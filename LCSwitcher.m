@@ -4241,17 +4241,40 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     });
 }
 
-// MARK: - 多任务完全全屏：把宿主窗口放到状态栏 / Dynamic Island 下方
+// MARK: - 多任务完全全屏安全区（刘海 / Dynamic Island）
 //
-// LiveContainer 在 isCollapsed && isMaximized 时隐藏窗口顶栏，并把
-// DecoratedAppSceneViewController 铺满整个 UIWindow（y = 0）。
-// iOS 18+ 上 -[AppSceneViewController updateSettingsWithBlock:] 只改 contentView.frame，
-// 客态安全区又会被 UIKitHooks.m 按 sceneView.superview 覆盖，真机上改 FBScene /
-// FBSMutableSceneSettings 并不可靠。
+// 保持 DecoratedAppSceneViewController 真正 edge-to-edge（y = 0，铺满窗口）。
+// 客态能否避开 Dynamic Island，取决于 FBScene 提交给客态进程的 safeAreaInsets。
 //
-// 因此改为宿主侧 UIKit 布局：顶栏继续隐藏，但最大化窗口本身下移到
-// hostWindow.safeAreaInsets.top 之下。横屏时 top 为 0，窗口自然铺满高度。
-// 窗口模式（顶栏可见）完全不改 LiveContainer 自己的 frame / 约束。
+// LiveContainer 在第一个 AppSceneViewController 初始化时才调用 UIKitFixesInit()，
+// swizzle FBScene _performUpdateWithoutActivation:。它在原始 update block 返回之后，
+// 把 sceneView.superview.safeAreaInsets 写进 safeAreaEdgeInsets / safeAreaInsetsPortrait。
+// 全屏时这个 superview 经常是 0。iOS 18+ 的 AppSceneViewController.updateSettingsWithBlock:
+// 只改 contentView.frame，不会把安全区提交给客态。
+//
+// 48b8e8a6 失败的原因：
+// 1. setter hook 只在 LCSwitcher 的 FBScene hook 已经进入时才生效；若当时 hook 不在调用链上，覆盖被静默跳过；
+// 2. 只 hook 了 UIMutableApplicationSceneSettings，没有按运行时真实 settings class 安装；
+// 3. 没有在 UIKitFixesInit 之后重新挂到 hook__performUpdateWithoutActivation:，也无法保证布局完成后强制走一次真正的 FBScene 更新。
+//
+// 这里改为：
+// 1. 窗口 frame 保持 LiveContainer 的全屏布局，不再下移，也不再加顶栏色块；
+// 2. UIKitFixesInit / AppSceneViewController init 之后，hook LiveContainer 调用的 hook__ 方法，
+//    在它覆盖安全区之后再写入宿主 window 的真实 safeAreaInsets；
+// 3. 布局完成后直接调用 FBScene updateSettingsWithBlock:，迫使客态收到最终安全区。
+// 仅在无顶栏全屏时覆盖。窗口模式保持 LiveContainer 写入的 top = 0，避免双重留白。
+// 横屏使用宿主当前方向的完整 safeAreaInsets（左右为 Dynamic Island，底部为 Home Indicator，top = 0）。
+
+static UIEdgeInsets LCSafeAreaInsetsPortraitFromCurrentInsets(UIEdgeInsets insets, UIInterfaceOrientation orientation) {
+    switch (orientation) {
+        case UIInterfaceOrientationLandscapeLeft:
+            return UIEdgeInsetsMake(insets.left, 0.0, insets.right, insets.bottom);
+        case UIInterfaceOrientationLandscapeRight:
+            return UIEdgeInsetsMake(insets.left, insets.bottom, insets.right, 0.0);
+        default:
+            return insets;
+    }
+}
 
 static BOOL LCMultitaskDockIsCollapsed(void) {
     id gnoix = LCGnoixBridge();
@@ -4301,6 +4324,19 @@ static UIEdgeInsets LCSafeAreaInsetsFromWindow(UIWindow *window) {
     return insets;
 }
 
+static id _Nullable LCSceneForAppSceneVC(id appSceneVC) {
+    if (!appSceneVC) return nil;
+    id presenter = nil;
+    @try {
+        presenter = [appSceneVC valueForKey:@"presenter"];
+    } @catch (__unused NSException *e) {}
+    if (!presenter) return nil;
+    @try {
+        return [presenter valueForKey:@"scene"];
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
 static NSArray<UIViewController *> *LCAllActiveDecoratedSceneVCs(void) {
     NSMutableArray<UIViewController *> *result = [NSMutableArray array];
     Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
@@ -4324,105 +4360,188 @@ static NSArray<UIViewController *> *LCAllActiveDecoratedSceneVCs(void) {
     return result;
 }
 
-static NSString * const LCFullscreenStatusStripIdentifier = @"LCSwitcherFullscreenStatusStrip";
-static BOOL gApplyingFullscreenHostLayout = NO;
+static UIView * _Nullable LCHostingViewForFBScene(id scene) {
+    if (!scene) return nil;
+    id delegate = nil;
+    @try {
+        delegate = [scene valueForKey:@"delegate"];
+    } @catch (__unused NSException *e) {}
+    if (!delegate) return nil;
 
-static UIView *LCFullscreenStatusStripInView(UIView *hostView) {
-    if (!hostView) return nil;
-    for (UIView *sub in hostView.subviews) {
-        if ([sub.accessibilityIdentifier isEqualToString:LCFullscreenStatusStripIdentifier]) {
-            return sub;
+    SEL sceneViewSel = NSSelectorFromString(@"sceneView");
+    if ([delegate respondsToSelector:sceneViewSel]) {
+        id view = ((id (*)(id, SEL))objc_msgSend)(delegate, sceneViewSel);
+        if ([view isKindOfClass:[UIView class]]) return (UIView *)view;
+    }
+    SEL sceneVCSel = NSSelectorFromString(@"sceneViewController");
+    if ([delegate respondsToSelector:sceneVCSel]) {
+        id vc = ((id (*)(id, SEL))objc_msgSend)(delegate, sceneVCSel);
+        if ([vc isKindOfClass:[UIViewController class]]) {
+            return [(UIViewController *)vc view];
         }
     }
     return nil;
 }
 
-static void LCUpdateFullscreenStatusStrip(UIViewController *dvc, BOOL visible, CGFloat topInset) {
-    UIView *hostView = dvc.view.superview ?: dvc.view.window;
-    if (!hostView) return;
-
-    UIView *strip = LCFullscreenStatusStripInView(hostView);
-    if (!visible || topInset < 0.5) {
-        strip.hidden = YES;
-        return;
+static UIViewController * _Nullable LCDecoratedVCFromResponder(UIResponder *responder) {
+    Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
+    if (!dvcCls || !responder) return nil;
+    UIResponder *current = responder;
+    while (current) {
+        if ([current isKindOfClass:dvcCls]) return (UIViewController *)current;
+        current = current.nextResponder;
     }
-
-    if (!strip) {
-        strip = [[UIView alloc] initWithFrame:CGRectZero];
-        strip.accessibilityIdentifier = LCFullscreenStatusStripIdentifier;
-        strip.userInteractionEnabled = NO;
-        strip.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [hostView insertSubview:strip atIndex:0];
+    if ([responder isKindOfClass:[UIView class]]) {
+        UIView *view = (UIView *)responder;
+        while (view) {
+            if ([view.nextResponder isKindOfClass:dvcCls]) {
+                return (UIViewController *)view.nextResponder;
+            }
+            view = view.superview;
+        }
     }
-
-    UIColor *fill = dvc.view.backgroundColor;
-    if (!fill || CGColorGetAlpha(fill.CGColor) < 0.01) {
-        fill = [UIColor systemBackgroundColor];
-    }
-    strip.backgroundColor = fill;
-    strip.hidden = NO;
-    strip.frame = CGRectMake(0.0, 0.0, hostView.bounds.size.width, topInset);
-    [hostView insertSubview:strip atIndex:0];
+    return nil;
 }
 
-static void LCRelayoutHostedScene(UIViewController *dvc) {
+static BOOL LCSceneMatchesAppSceneVC(id scene, id appSceneVC) {
+    if (!scene || !appSceneVC) return NO;
+    id candidate = LCSceneForAppSceneVC(appSceneVC);
+    if (candidate == scene) return YES;
+    NSString *sceneID = nil;
+    NSString *candidateID = nil;
+    @try {
+        id value = [scene valueForKey:@"identifier"];
+        if ([value isKindOfClass:[NSString class]]) sceneID = value;
+    } @catch (__unused NSException *e) {}
+    @try {
+        id value = [candidate valueForKey:@"identifier"];
+        if ([value isKindOfClass:[NSString class]]) candidateID = value;
+    } @catch (__unused NSException *e) {}
+    if (sceneID.length > 0 && [sceneID isEqualToString:candidateID]) return YES;
+    @try {
+        NSString *appSceneID = [appSceneVC valueForKey:@"sceneID"];
+        if (sceneID.length > 0 && [sceneID isEqualToString:appSceneID]) return YES;
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static UIViewController * _Nullable LCDecoratedVCForFBScene(id scene) {
+    if (!scene) return nil;
+    UIViewController *fromHierarchy = LCDecoratedVCFromResponder(LCHostingViewForFBScene(scene));
+    if (fromHierarchy) return fromHierarchy;
+    for (UIViewController *dvc in LCAllActiveDecoratedSceneVCs()) {
+        id appSceneVC = nil;
+        @try {
+            appSceneVC = [dvc valueForKey:@"appSceneVC"];
+        } @catch (__unused NSException *e) {}
+        if (LCSceneMatchesAppSceneVC(scene, appSceneVC)) return dvc;
+    }
+    return nil;
+}
+
+static void LCWriteSceneSafeAreaInsets(id settings, UIEdgeInsets insets, UIInterfaceOrientation orientation) {
+    if (!settings) return;
+    UIEdgeInsets portraitInsets = LCSafeAreaInsetsPortraitFromCurrentInsets(insets, orientation);
+    SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
+    SEL setPortrait = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+    SEL setEdge = NSSelectorFromString(@"setSafeAreaEdgeInsets:");
+    if ([settings respondsToSelector:setPeriphery]) {
+        ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, insets);
+    }
+    if ([settings respondsToSelector:setPortrait]) {
+        ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPortrait, portraitInsets);
+    }
+    if ([settings respondsToSelector:setEdge]) {
+        ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setEdge, insets);
+    }
+}
+
+static BOOL LCFullscreenSafeAreaForScene(id scene, UIEdgeInsets *outInsets, UIInterfaceOrientation *outOrientation, id settings) {
+    if (!scene) return NO;
+
+    SEL viewServiceSel = NSSelectorFromString(@"ui_viewServiceComponent");
+    if ([scene respondsToSelector:viewServiceSel]) {
+        id component = ((id (*)(id, SEL))objc_msgSend)(scene, viewServiceSel);
+        if (component) return NO;
+    }
+
+    UIViewController *dvc = LCDecoratedVCForFBScene(scene);
+    if (!dvc || !LCDecoratedVCIsBorderlessFullscreen(dvc)) return NO;
+
     id appSceneVC = nil;
     @try {
         appSceneVC = [dvc valueForKey:@"appSceneVC"];
     } @catch (__unused NSException *e) {}
-    UIView *sceneView = nil;
-    if ([appSceneVC isKindOfClass:[UIViewController class]]) {
-        sceneView = [(UIViewController *)appSceneVC view];
-    }
-    [dvc.view setNeedsLayout];
-    [dvc.view layoutIfNeeded];
-    [sceneView setNeedsLayout];
-    [sceneView layoutIfNeeded];
-
-    SEL updateFrameSel = NSSelectorFromString(@"updateFrameWithSettingsBlock:");
-    if (appSceneVC && [appSceneVC respondsToSelector:updateFrameSel]) {
+    if (appSceneVC) {
         @try {
-            ((void (*)(id, SEL, id))objc_msgSend)(appSceneVC, updateFrameSel, nil);
+            if ([[appSceneVC valueForKey:@"shouldIgnoreSceneUpdates"] boolValue]) return NO;
         } @catch (__unused NSException *e) {}
     }
+
+    UIWindow *window = dvc.view.window ?: LCHostingViewForFBScene(scene).window;
+    UIEdgeInsets insets = LCSafeAreaInsetsFromWindow(window);
+    CGFloat scale = 1.0;
+    if (appSceneVC) {
+        @try {
+            CGFloat sceneScale = [[appSceneVC valueForKey:@"scaleRatio"] doubleValue];
+            if (sceneScale > 0.01) scale = sceneScale;
+        } @catch (__unused NSException *e) {}
+    }
+    insets = UIEdgeInsetsMake(insets.top / scale, insets.left / scale, insets.bottom / scale, insets.right / scale);
+
+    UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
+    SEL orientationSel = NSSelectorFromString(@"interfaceOrientation");
+    if (settings && [settings respondsToSelector:orientationSel]) {
+        orientation = ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(settings, orientationSel);
+    } else if (window.windowScene) {
+        orientation = window.windowScene.interfaceOrientation;
+    }
+
+    if (outInsets) *outInsets = insets;
+    if (outOrientation) *outOrientation = orientation;
+    return YES;
 }
 
-static void LCApplyFullscreenHostLayout(UIViewController *dvc) {
-    if (!dvc || gApplyingFullscreenHostLayout) return;
-    UIWindow *window = dvc.view.window;
-    if (!window) return;
-
-    gApplyingFullscreenHostLayout = YES;
-    BOOL fullscreen = LCDecoratedVCIsBorderlessFullscreen(dvc);
-    CGFloat topInset = fullscreen ? LCSafeAreaInsetsFromWindow(window).top : 0.0;
-    LCUpdateFullscreenStatusStrip(dvc, fullscreen, topInset);
-
-    if (fullscreen && topInset > 0.5) {
-        CGRect bounds = window.bounds;
-        CGRect frame = dvc.view.frame;
-        BOOL snappedToTop = frame.origin.y < (topInset - 0.5);
-        BOOL coversStatusBar = CGRectGetMaxY(frame) > (CGRectGetMaxY(bounds) - 1.0) && frame.size.height > (bounds.size.height - topInset + 0.5);
-        if (snappedToTop || coversStatusBar) {
-            frame.origin.x = 0.0;
-            frame.origin.y = topInset;
-            frame.size.width = bounds.size.width;
-            frame.size.height = MAX(0.0, bounds.size.height - topInset);
-            dvc.view.frame = frame;
-            LCRelayoutHostedScene(dvc);
-        } else if (fabs(frame.origin.y - topInset) < 0.5) {
-            LCRelayoutHostedScene(dvc);
-        }
-    }
-    gApplyingFullscreenHostLayout = NO;
+static void LCOverrideFullscreenSafeAreaForScene(id scene, id settings) {
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
+    if (!LCFullscreenSafeAreaForScene(scene, &insets, &orientation, settings)) return;
+    LCWriteSceneSafeAreaInsets(settings, insets, orientation);
 }
 
 static void LCInstallFullscreenSafeAreaHookIfNeeded(void);
+
+static void LCForceGuestSceneSafeAreaUpdate(UIViewController *dvc) {
+    if (!dvc) return;
+    LCInstallFullscreenSafeAreaHookIfNeeded();
+    id appSceneVC = nil;
+    @try {
+        appSceneVC = [dvc valueForKey:@"appSceneVC"];
+    } @catch (__unused NSException *e) {}
+    if (!appSceneVC) return;
+    @try {
+        if ([[appSceneVC valueForKey:@"shouldIgnoreSceneUpdates"] boolValue]) return;
+    } @catch (__unused NSException *e) {}
+
+    [dvc.view layoutIfNeeded];
+    id scene = LCSceneForAppSceneVC(appSceneVC);
+    SEL updateSel = NSSelectorFromString(@"updateSettingsWithBlock:");
+    if (!scene || ![scene respondsToSelector:updateSel]) return;
+
+    // 必须直接打到 FBScene。iOS 18+ 的 AppSceneViewController.updateSettingsWithBlock: 不会提交安全区。
+    void (^block)(id) = ^(id settings) {
+        LCOverrideFullscreenSafeAreaForScene(scene, settings);
+    };
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(scene, updateSel, block);
+    } @catch (__unused NSException *e) {}
+}
 
 static void LCRefreshAllMultitaskFullscreenSafeAreas(BOOL refreshSceneIfChanged) {
     if (!refreshSceneIfChanged) return;
     LCInstallFullscreenSafeAreaHookIfNeeded();
     for (UIViewController *dvc in LCAllActiveDecoratedSceneVCs()) {
-        LCApplyFullscreenHostLayout(dvc);
+        LCForceGuestSceneSafeAreaUpdate(dvc);
     }
 }
 
@@ -4460,61 +4579,213 @@ static void LCUpdateVerticalConstraintsForAllDecoratedWindows(void) {
 }
 
 static void (*orig_DecoratedVC_updateVerticalConstraints)(id, SEL) = NULL;
-static void (*orig_DecoratedVC_updateMaximizedFrameWithSettings)(id, SEL, id) = NULL;
 static BOOL gFullscreenSafeAreaHookInstalled = NO;
-
-static void LCScheduleFullscreenHostLayout(UIViewController *dvc) {
-    if (!dvc) return;
-    LCApplyFullscreenHostLayout(dvc);
-    __weak UIViewController *weakDVC = dvc;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.36 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIViewController *strongDVC = weakDVC;
-        if (!strongDVC) return;
-        LCApplyFullscreenHostLayout(strongDVC);
-    });
-}
+static BOOL gApplyingFullscreenSafeArea = NO;
 
 static void hook_DecoratedVC_updateVerticalConstraints(id self, SEL _cmd) {
     if (orig_DecoratedVC_updateVerticalConstraints) {
         orig_DecoratedVC_updateVerticalConstraints(self, _cmd);
     }
+    if (gApplyingFullscreenSafeArea) return;
     if (![self isKindOfClass:[UIViewController class]]) return;
-    LCScheduleFullscreenHostLayout((UIViewController *)self);
+    UIViewController *dvc = (UIViewController *)self;
+    gApplyingFullscreenSafeArea = YES;
+    LCForceGuestSceneSafeAreaUpdate(dvc);
+    gApplyingFullscreenSafeArea = NO;
+    __weak UIViewController *weakDVC = dvc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.36 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *strongDVC = weakDVC;
+        if (!strongDVC) return;
+        LCForceGuestSceneSafeAreaUpdate(strongDVC);
+    });
 }
 
-static void hook_DecoratedVC_updateMaximizedFrameWithSettings(id self, SEL _cmd, id settings) {
-    if (orig_DecoratedVC_updateMaximizedFrameWithSettings) {
-        orig_DecoratedVC_updateMaximizedFrameWithSettings(self, _cmd, settings);
-    }
-    if (![self isKindOfClass:[UIViewController class]]) return;
-    LCApplyFullscreenHostLayout((UIViewController *)self);
+typedef void (*LCFBSceneUpdateIMP)(id, SEL, void (^)(id settings, id context));
+typedef void (*LCSceneSettingsInsetsIMP)(id, SEL, UIEdgeInsets);
+
+static LCFBSceneUpdateIMP orig_FBScene_performUpdate = NULL;
+static LCSceneSettingsInsetsIMP orig_setSafeAreaInsetsPortrait = NULL;
+static LCSceneSettingsInsetsIMP orig_setSafeAreaEdgeInsets = NULL;
+static LCSceneSettingsInsetsIMP orig_setPeripheryInsets = NULL;
+static id gLCCurrentUpdatingFBScene = nil;
+static NSInteger gLCCurrentUpdatingFBSceneDepth = 0;
+static BOOL gLCApplyingSafeAreaInsets = NO;
+static Class gLCHookedSettingsClass = Nil;
+
+static void LCPushUpdatingFBScene(id scene) {
+    gLCCurrentUpdatingFBSceneDepth += 1;
+    gLCCurrentUpdatingFBScene = scene;
 }
 
-static BOOL LCHookDecoratedVCMethod(Class cls, SEL sel, IMP hook, IMP *origOut) {
+static void LCPopUpdatingFBScene(id previousScene) {
+    if (gLCCurrentUpdatingFBSceneDepth > 0) gLCCurrentUpdatingFBSceneDepth -= 1;
+    gLCCurrentUpdatingFBScene = (gLCCurrentUpdatingFBSceneDepth > 0) ? previousScene : nil;
+}
+
+static BOOL LCHookSettingsSetter(Class cls, SEL sel, IMP hook, LCSceneSettingsInsetsIMP *origOut) {
+    if (!cls || !sel || !hook || !origOut) return NO;
     Method method = class_getInstanceMethod(cls, sel);
     if (!method) return NO;
     IMP current = method_getImplementation(method);
     if (current == hook) return YES;
-    *origOut = method_setImplementation(method, hook);
+    const char *types = method_getTypeEncoding(method);
+    if (class_addMethod(cls, sel, hook, types)) {
+        *origOut = (LCSceneSettingsInsetsIMP)current;
+    } else {
+        *origOut = (LCSceneSettingsInsetsIMP)method_setImplementation(class_getInstanceMethod(cls, sel), hook);
+    }
     return YES;
 }
 
+static void hook_setSafeAreaInsetsPortrait(id self, SEL _cmd, UIEdgeInsets insets);
+static void hook_setSafeAreaEdgeInsets(id self, SEL _cmd, UIEdgeInsets insets);
+static void hook_setPeripheryInsets(id self, SEL _cmd, UIEdgeInsets insets);
+
+static BOOL LCSettingsClassAlreadyHooked(Class settingsCls) {
+    SEL sel = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+    Method method = class_getInstanceMethod(settingsCls, sel);
+    if (!method) return NO;
+    return method_getImplementation(method) == (IMP)hook_setSafeAreaInsetsPortrait;
+}
+
+static void LCInstallSettingsSetterHooksForClass(Class settingsCls) {
+    if (!settingsCls || LCSettingsClassAlreadyHooked(settingsCls)) return;
+    LCHookSettingsSetter(settingsCls, NSSelectorFromString(@"setSafeAreaInsetsPortrait:"), (IMP)hook_setSafeAreaInsetsPortrait, &orig_setSafeAreaInsetsPortrait);
+    LCHookSettingsSetter(settingsCls, NSSelectorFromString(@"setSafeAreaEdgeInsets:"), (IMP)hook_setSafeAreaEdgeInsets, &orig_setSafeAreaEdgeInsets);
+    LCHookSettingsSetter(settingsCls, NSSelectorFromString(@"setPeripheryInsets:"), (IMP)hook_setPeripheryInsets, &orig_setPeripheryInsets);
+    gLCHookedSettingsClass = settingsCls;
+}
+
+static void LCInstallSceneSettingsSafeAreaHooksIfNeeded(id settings) {
+    Class runtimeCls = settings ? object_getClass(settings) : Nil;
+    if (runtimeCls) {
+        LCInstallSettingsSetterHooksForClass(runtimeCls);
+        return;
+    }
+    Class settingsCls = NSClassFromString(@"UIMutableApplicationSceneSettings");
+    if (!settingsCls) settingsCls = NSClassFromString(@"FBSMutableSceneSettings");
+    LCInstallSettingsSetterHooksForClass(settingsCls);
+}
+
+static BOOL LCCorrectedInsetsForCurrentScene(id settings, BOOL portrait, UIEdgeInsets *outInsets) {
+    if (!settings || !outInsets || gLCApplyingSafeAreaInsets || !gLCCurrentUpdatingFBScene) return NO;
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
+    if (!LCFullscreenSafeAreaForScene(gLCCurrentUpdatingFBScene, &insets, &orientation, settings)) return NO;
+    *outInsets = portrait ? LCSafeAreaInsetsPortraitFromCurrentInsets(insets, orientation) : insets;
+    return YES;
+}
+
+static void hook_setSafeAreaInsetsPortrait(id self, SEL _cmd, UIEdgeInsets insets) {
+    UIEdgeInsets corrected = UIEdgeInsetsZero;
+    if (LCCorrectedInsetsForCurrentScene(self, YES, &corrected)) insets = corrected;
+    if (orig_setSafeAreaInsetsPortrait) orig_setSafeAreaInsetsPortrait(self, _cmd, insets);
+}
+
+static void hook_setSafeAreaEdgeInsets(id self, SEL _cmd, UIEdgeInsets insets) {
+    UIEdgeInsets corrected = UIEdgeInsetsZero;
+    if (LCCorrectedInsetsForCurrentScene(self, NO, &corrected)) insets = corrected;
+    if (orig_setSafeAreaEdgeInsets) orig_setSafeAreaEdgeInsets(self, _cmd, insets);
+}
+
+static void hook_setPeripheryInsets(id self, SEL _cmd, UIEdgeInsets insets) {
+    UIEdgeInsets corrected = UIEdgeInsetsZero;
+    if (LCCorrectedInsetsForCurrentScene(self, NO, &corrected)) insets = corrected;
+    if (orig_setPeripheryInsets) orig_setPeripheryInsets(self, _cmd, insets);
+}
+
+static void LCInvokeFBSceneUpdate(id self, SEL fallbackSel, void (^updateBlock)(id, id)) {
+    id previousScene = gLCCurrentUpdatingFBScene;
+    LCPushUpdatingFBScene(self);
+    void (^wrapped)(id, id) = ^(id settings, id context) {
+        LCInstallSceneSettingsSafeAreaHooksIfNeeded(settings);
+        if (updateBlock) updateBlock(settings, context);
+        // LiveContainer 会在它自己的 block 末尾覆盖安全区。这里在整段 block 返回后再写一次，
+        // 保证提交给客态之前的最终值是宿主 window 的 safeAreaInsets。
+        gLCApplyingSafeAreaInsets = YES;
+        LCOverrideFullscreenSafeAreaForScene(self, settings);
+        gLCApplyingSafeAreaInsets = NO;
+    };
+    if (orig_FBScene_performUpdate) {
+        orig_FBScene_performUpdate(self, fallbackSel, wrapped);
+    }
+    LCPopUpdatingFBScene(previousScene);
+}
+
+static void hook_FBScene_performUpdateWithoutActivation(id self, SEL _cmd, void (^updateBlock)(id settings, id context)) {
+    LCInvokeFBSceneUpdate(self, _cmd, updateBlock);
+}
+
+static void LCInstallFBSceneSafeAreaHookIfNeeded(void) {
+    LCInstallSceneSettingsSafeAreaHooksIfNeeded(nil);
+
+    Class fbSceneClass = NSClassFromString(@"FBScene");
+    if (!fbSceneClass) return;
+
+    SEL liveContainerSel = NSSelectorFromString(@"hook__performUpdateWithoutActivation:");
+    SEL rawSel = NSSelectorFromString(@"_performUpdateWithoutActivation:");
+    Method liveContainerMethod = class_getInstanceMethod(fbSceneClass, liveContainerSel);
+    if (liveContainerMethod) {
+        IMP current = method_getImplementation(liveContainerMethod);
+        if (current == (IMP)hook_FBScene_performUpdateWithoutActivation) return;
+        // UIKitFixesInit 之后，LiveContainer 通过 hook__ 调用原始实现。
+        // 只替换 hook__，这样我们的回写发生在 LiveContainer 覆盖之后。
+        orig_FBScene_performUpdate = (LCFBSceneUpdateIMP)method_setImplementation(liveContainerMethod, (IMP)hook_FBScene_performUpdateWithoutActivation);
+        return;
+    }
+
+    Method rawMethod = class_getInstanceMethod(fbSceneClass, rawSel);
+    if (!rawMethod) return;
+    IMP current = method_getImplementation(rawMethod);
+    if (current == (IMP)hook_FBScene_performUpdateWithoutActivation) return;
+    orig_FBScene_performUpdate = (LCFBSceneUpdateIMP)method_setImplementation(rawMethod, (IMP)hook_FBScene_performUpdateWithoutActivation);
+}
+
+static id (*orig_AppSceneVC_init)(id, SEL, id, id, id) = NULL;
+static BOOL gAppSceneInitHookInstalled = NO;
+
+static id hook_AppSceneVC_init(id self, SEL _cmd, id bundleId, id dataUUID, id delegate) {
+    id result = orig_AppSceneVC_init ? orig_AppSceneVC_init(self, _cmd, bundleId, dataUUID, delegate) : nil;
+    // init 里会 dispatch_once 调用 UIKitFixesInit。返回后 LiveContainer 的 FBScene swizzle 一定已经装好。
+    LCInstallFBSceneSafeAreaHookIfNeeded();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCScheduleMultitaskFullscreenSafeAreaRefresh();
+    });
+    return result;
+}
+
+static void LCInstallAppSceneInitHookIfNeeded(void) {
+    if (gAppSceneInitHookInstalled) return;
+    Class cls = LCFindHostClass(@"AppSceneViewController");
+    if (!cls) return;
+    SEL sel = NSSelectorFromString(@"initWithBundleId:dataUUID:delegate:");
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return;
+    IMP current = method_getImplementation(method);
+    if (current == (IMP)hook_AppSceneVC_init) {
+        gAppSceneInitHookInstalled = YES;
+        return;
+    }
+    orig_AppSceneVC_init = (id (*)(id, SEL, id, id, id))method_setImplementation(method, (IMP)hook_AppSceneVC_init);
+    gAppSceneInitHookInstalled = YES;
+}
+
 static void LCInstallFullscreenSafeAreaHookIfNeeded(void) {
+    LCInstallAppSceneInitHookIfNeeded();
+    LCInstallFBSceneSafeAreaHookIfNeeded();
     if (gFullscreenSafeAreaHookInstalled) return;
     Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
     if (!dvcCls) return;
-
-    BOOL hookedConstraints = LCHookDecoratedVCMethod(dvcCls,
-                                                     NSSelectorFromString(@"updateVerticalConstraints"),
-                                                     (IMP)hook_DecoratedVC_updateVerticalConstraints,
-                                                     (IMP *)&orig_DecoratedVC_updateVerticalConstraints);
-    LCHookDecoratedVCMethod(dvcCls,
-                            NSSelectorFromString(@"updateMaximizedFrameWithSettings:"),
-                            (IMP)hook_DecoratedVC_updateMaximizedFrameWithSettings,
-                            (IMP *)&orig_DecoratedVC_updateMaximizedFrameWithSettings);
-    if (hookedConstraints) {
+    SEL sel = NSSelectorFromString(@"updateVerticalConstraints");
+    Method method = class_getInstanceMethod(dvcCls, sel);
+    if (!method) return;
+    IMP current = method_getImplementation(method);
+    if (current == (IMP)hook_DecoratedVC_updateVerticalConstraints) {
         gFullscreenSafeAreaHookInstalled = YES;
+        return;
     }
+    orig_DecoratedVC_updateVerticalConstraints = (void (*)(id, SEL))method_setImplementation(method, (IMP)hook_DecoratedVC_updateVerticalConstraints);
+    gFullscreenSafeAreaHookInstalled = YES;
 }
 
 - (BOOL)isActiveMultitaskTrueFullscreen {
@@ -6474,7 +6745,7 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                         });
                     }
                 }
-                // 全屏时把最大化窗口重新放到状态栏下方。窗口模式不改 LiveContainer 布局。
+                // 全屏时在布局完成后强制 FBScene 提交宿主 safeAreaInsets。窗口模式不覆盖。
                 // 不在定时器里反复调用 updateVerticalConstraints，避免每 2 秒重播 0.3s 约束动画。
                 if (collapsed || preferFullscreen) {
                     LCRefreshAllMultitaskFullscreenSafeAreas(YES);
