@@ -11,6 +11,7 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <math.h>
 #import <sys/stat.h>
 #import <signal.h>
 #import <unistd.h>
@@ -3542,6 +3543,8 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 - (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated;
 - (void)resetInactivityTimer;
 - (void)updateLayoutForCanvasSize:(CGSize)size;
+- (NSArray<UIViewController *> *)allActiveDecoratedSceneVCs;
+- (void)refreshAppList;
 
 @end
 
@@ -4238,6 +4241,347 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     });
 }
 
+// MARK: - 多任务完全全屏安全区（刘海 / Dynamic Island）
+//
+// LiveContainer 在 isCollapsed && isMaximized 时隐藏窗口顶栏，并把 DecoratedAppSceneViewController
+// 铺满整个 UIWindow（y = 0）。iOS 18+ 上客态安全区不由 updateMaximizedSafeAreaWithSettings: 决定：
+// -[AppSceneViewController updateSettingsWithBlock:] 只改 contentView.frame，真正写入
+// safeAreaInsetsPortrait / safeAreaEdgeInsets 的是 UIKitHooks.m 对 FBScene
+// _performUpdateWithoutActivation: 的 hook，而且它在原始 update block 返回之后覆盖这些值。
+//
+// 上一版改 additionalSafeAreaInsets 在真机上没有效果，原因是：
+// 1. 改 additionalSafeAreaInsets 本身不会触发 FBScene 更新；
+// 2. 随后的 updateFrameWithSettingsBlock: 在 iOS 18+ 只设置 contentView.frame，frame 没变时
+//    不一定再走 _performUpdateWithoutActivation:；
+// 3. 即使宿主视图已经有正确 safeAreaInsets，hook 读到的 sceneView.superview 仍可能是 0，
+//    补偿逻辑会因为“宿主 insets 已经够”而直接跳过。
+// 所以这里改为在 LiveContainer 的 hook 覆盖之后，直接把宿主 window 的安全区写进场景设置。
+// 仅在无顶栏全屏时覆盖；窗口模式不改 LiveContainer 自己写入的值，避免和顶栏叠出双重留白。
+
+static LCSwitcherOverlayController * _Nullable LCHostOverlayController(void) {
+    LCSwitcher *mgr = [LCSwitcher sharedManager];
+    if (!mgr) return nil;
+    @try {
+        id overlay = [mgr valueForKey:@"overlayController"];
+        if ([overlay isKindOfClass:[LCSwitcherOverlayController class]]) {
+            return (LCSwitcherOverlayController *)overlay;
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static UIEdgeInsets LCSafeAreaInsetsPortraitFromCurrentInsets(UIEdgeInsets insets, UIInterfaceOrientation orientation) {
+    switch (orientation) {
+        case UIInterfaceOrientationLandscapeLeft:
+            return UIEdgeInsetsMake(insets.left, 0.0, insets.right, insets.bottom);
+        case UIInterfaceOrientationLandscapeRight:
+            return UIEdgeInsetsMake(insets.left, insets.bottom, insets.right, 0.0);
+        default:
+            return insets;
+    }
+}
+
+static BOOL LCMultitaskDockIsCollapsed(void) {
+    id gnoix = LCGnoixBridge();
+    if (gnoix) {
+        @try {
+            if ([gnoix respondsToSelector:NSSelectorFromString(@"isFocusedMaximized")]) {
+                return [[gnoix valueForKey:@"isFocusedMaximized"] boolValue];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    Class dockMgrCls = LCFindHostClass(@"MultitaskDockManager");
+    if (!dockMgrCls || ![dockMgrCls respondsToSelector:@selector(shared)]) return NO;
+    id dockMgr = [dockMgrCls valueForKey:@"shared"];
+    if (!dockMgr) return NO;
+    @try {
+        return [[dockMgr valueForKey:@"isCollapsed"] boolValue];
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static BOOL LCDecoratedVCIsBorderlessFullscreen(UIViewController *dvc) {
+    if (!dvc) return NO;
+    BOOL maximized = NO;
+    @try {
+        maximized = [[dvc valueForKey:@"isMaximized"] boolValue];
+    } @catch (__unused NSException *e) {}
+    if (!maximized) return NO;
+
+    BOOL navHidden = NO;
+    @try {
+        UIView *navBar = [dvc valueForKey:@"navigationBar"];
+        if ([navBar isKindOfClass:[UIView class]]) {
+            navHidden = navBar.hidden || navBar.alpha < 0.01 || navBar.bounds.size.height < 1.0;
+        }
+    } @catch (__unused NSException *e) {}
+
+    return LCMultitaskDockIsCollapsed() || navHidden;
+}
+
+static UIEdgeInsets LCHostWindowSafeAreaInsets(UIViewController *dvc) {
+    UIWindow *window = dvc.view.window;
+    if (!window) return UIEdgeInsetsZero;
+    UIEdgeInsets insets = window.safeAreaInsets;
+    if (insets.top < 0.5 && insets.left < 0.5 && insets.bottom < 0.5 && insets.right < 0.5) {
+        UIView *rootView = window.rootViewController.view;
+        if (rootView) insets = rootView.safeAreaInsets;
+    }
+    return insets;
+}
+
+static id _Nullable LCSceneForAppSceneVC(id appSceneVC) {
+    if (!appSceneVC) return nil;
+    id presenter = nil;
+    @try {
+        presenter = [appSceneVC valueForKey:@"presenter"];
+    } @catch (__unused NSException *e) {}
+    if (!presenter) return nil;
+    @try {
+        return [presenter valueForKey:@"scene"];
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static UIViewController * _Nullable LCDecoratedVCForFBScene(id scene) {
+    if (!scene) return nil;
+    LCSwitcherOverlayController *overlay = LCHostOverlayController();
+    NSArray<UIViewController *> *dvcs = overlay ? [overlay allActiveDecoratedSceneVCs] : nil;
+    for (UIViewController *dvc in dvcs) {
+        id appSceneVC = nil;
+        @try {
+            appSceneVC = [dvc valueForKey:@"appSceneVC"];
+        } @catch (__unused NSException *e) {}
+        if (LCSceneForAppSceneVC(appSceneVC) == scene) {
+            return dvc;
+        }
+    }
+    return nil;
+}
+
+static void LCWriteSceneSafeAreaInsets(id settings, UIEdgeInsets insets, UIInterfaceOrientation orientation) {
+    if (!settings) return;
+    UIEdgeInsets portraitInsets = LCSafeAreaInsetsPortraitFromCurrentInsets(insets, orientation);
+    SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
+    SEL setPortrait = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+    SEL setEdge = NSSelectorFromString(@"setSafeAreaEdgeInsets:");
+    if ([settings respondsToSelector:setPeriphery]) {
+        ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, insets);
+    }
+    if ([settings respondsToSelector:setPortrait]) {
+        ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPortrait, portraitInsets);
+    }
+    if ([settings respondsToSelector:setEdge]) {
+        ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setEdge, insets);
+    }
+}
+
+static void LCOverrideFullscreenSafeAreaForScene(id scene, id settings) {
+    if (!scene || !settings) return;
+
+    SEL viewServiceSel = NSSelectorFromString(@"ui_viewServiceComponent");
+    if ([scene respondsToSelector:viewServiceSel]) {
+        id component = ((id (*)(id, SEL))objc_msgSend)(scene, viewServiceSel);
+        if (component) return;
+    }
+
+    UIViewController *dvc = LCDecoratedVCForFBScene(scene);
+    if (!dvc || !LCDecoratedVCIsBorderlessFullscreen(dvc)) return;
+
+    id appSceneVC = nil;
+    @try {
+        appSceneVC = [dvc valueForKey:@"appSceneVC"];
+    } @catch (__unused NSException *e) {}
+    if (appSceneVC) {
+        @try {
+            if ([[appSceneVC valueForKey:@"shouldIgnoreSceneUpdates"] boolValue]) return;
+        } @catch (__unused NSException *e) {}
+    }
+
+    UIEdgeInsets insets = LCHostWindowSafeAreaInsets(dvc);
+    CGFloat scale = 1.0;
+    if (appSceneVC) {
+        @try {
+            CGFloat sceneScale = [[appSceneVC valueForKey:@"scaleRatio"] doubleValue];
+            if (sceneScale > 0.01) scale = sceneScale;
+        } @catch (__unused NSException *e) {}
+    }
+    insets = UIEdgeInsetsMake(insets.top / scale, insets.left / scale, insets.bottom / scale, insets.right / scale);
+
+    UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
+    SEL orientationSel = NSSelectorFromString(@"interfaceOrientation");
+    if ([settings respondsToSelector:orientationSel]) {
+        orientation = ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(settings, orientationSel);
+    } else if (dvc.view.window.windowScene) {
+        orientation = dvc.view.window.windowScene.interfaceOrientation;
+    }
+    LCWriteSceneSafeAreaInsets(settings, insets, orientation);
+}
+
+static void LCForceGuestSceneSafeAreaUpdate(UIViewController *dvc) {
+    if (!dvc) return;
+    id appSceneVC = nil;
+    @try {
+        appSceneVC = [dvc valueForKey:@"appSceneVC"];
+    } @catch (__unused NSException *e) {}
+    if (!appSceneVC) return;
+    @try {
+        if ([[appSceneVC valueForKey:@"shouldIgnoreSceneUpdates"] boolValue]) return;
+    } @catch (__unused NSException *e) {}
+
+    id scene = LCSceneForAppSceneVC(appSceneVC);
+    SEL updateSel = NSSelectorFromString(@"updateSettingsWithBlock:");
+    if (!scene || ![scene respondsToSelector:updateSel]) return;
+
+    // 直接走 FBScene 更新。iOS 18+ 的 AppSceneViewController.updateSettingsWithBlock: 不会把安全区写进场景。
+    void (^block)(id) = ^(id settings) {
+        LCOverrideFullscreenSafeAreaForScene(scene, settings);
+    };
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(scene, updateSel, block);
+    } @catch (__unused NSException *e) {}
+}
+
+static void LCRefreshAllMultitaskFullscreenSafeAreas(BOOL refreshSceneIfChanged) {
+    if (!refreshSceneIfChanged) return;
+    LCSwitcherOverlayController *overlay = LCHostOverlayController();
+    NSArray<UIViewController *> *dvcs = overlay ? [overlay allActiveDecoratedSceneVCs] : nil;
+    for (UIViewController *dvc in dvcs) {
+        LCForceGuestSceneSafeAreaUpdate(dvc);
+    }
+}
+
+static void LCScheduleMultitaskFullscreenSafeAreaRefresh(void) {
+    LCRefreshAllMultitaskFullscreenSafeAreas(YES);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCRefreshAllMultitaskFullscreenSafeAreas(YES);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.36 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCRefreshAllMultitaskFullscreenSafeAreas(YES);
+    });
+}
+
+static void LCMaximizeAllDecoratedSceneWindows(void) {
+    LCSwitcherOverlayController *overlay = LCHostOverlayController();
+    if (!overlay) return;
+    for (UIViewController *dvc in [overlay allActiveDecoratedSceneVCs]) {
+        @try {
+            BOOL isMax = [[dvc valueForKey:@"isMaximized"] boolValue];
+            SEL maxSel = NSSelectorFromString(@"maximizeWindow");
+            if (!isMax && [dvc respondsToSelector:maxSel]) {
+                [dvc performSelector:maxSel];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+}
+
+static void LCUpdateVerticalConstraintsForAllDecoratedWindows(void) {
+    LCSwitcherOverlayController *overlay = LCHostOverlayController();
+    if (!overlay) return;
+    SEL updateVertSel = NSSelectorFromString(@"updateVerticalConstraints");
+    for (UIViewController *dvc in [overlay allActiveDecoratedSceneVCs]) {
+        if ([dvc respondsToSelector:updateVertSel]) {
+            @try {
+                [dvc performSelector:updateVertSel];
+            } @catch (__unused NSException *e) {}
+        }
+    }
+}
+
+static void (*orig_DecoratedVC_updateVerticalConstraints)(id, SEL) = NULL;
+static BOOL gFullscreenSafeAreaHookInstalled = NO;
+static BOOL gApplyingFullscreenSafeArea = NO;
+
+static void hook_DecoratedVC_updateVerticalConstraints(id self, SEL _cmd) {
+    if (orig_DecoratedVC_updateVerticalConstraints) {
+        orig_DecoratedVC_updateVerticalConstraints(self, _cmd);
+    }
+    if (gApplyingFullscreenSafeArea) return;
+    if (![self isKindOfClass:[UIViewController class]]) return;
+    UIViewController *dvc = (UIViewController *)self;
+    gApplyingFullscreenSafeArea = YES;
+    LCForceGuestSceneSafeAreaUpdate(dvc);
+    gApplyingFullscreenSafeArea = NO;
+    __weak UIViewController *weakDVC = dvc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.36 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *strongDVC = weakDVC;
+        if (!strongDVC) return;
+        LCForceGuestSceneSafeAreaUpdate(strongDVC);
+    });
+}
+
+typedef void (*LCFBSceneUpdateIMP)(id, SEL, void (^)(id settings, id context));
+static LCFBSceneUpdateIMP orig_FBScene_performUpdate = NULL;
+static LCFBSceneUpdateIMP orig_FBScene_liveContainerHook = NULL;
+static NSInteger gFBSceneSafeAreaHookMode = 0; // 1 = raw _performUpdateWithoutActivation:, 2 = LiveContainer hook__ method
+
+static void LCInvokeFBSceneUpdate(LCFBSceneUpdateIMP orig, id self, SEL fallbackSel, void (^updateBlock)(id, id)) {
+    void (^wrapped)(id, id) = ^(id settings, id context) {
+        if (updateBlock) updateBlock(settings, context);
+        // LiveContainer 的 UIKitHooks 会在它自己的 block 末尾覆盖安全区，所以必须在原 block 返回后再写一次。
+        LCOverrideFullscreenSafeAreaForScene(self, settings);
+    };
+    if (orig) {
+        orig(self, fallbackSel, wrapped);
+    }
+}
+
+static void hook_FBScene_performUpdateWithoutActivation(id self, SEL _cmd, void (^updateBlock)(id settings, id context)) {
+    LCInvokeFBSceneUpdate(orig_FBScene_performUpdate, self, _cmd, updateBlock);
+}
+
+static void hook_FBScene_liveContainerPerformUpdate(id self, SEL _cmd, void (^updateBlock)(id settings, id context)) {
+    LCInvokeFBSceneUpdate(orig_FBScene_liveContainerHook, self, _cmd, updateBlock);
+}
+
+static void LCInstallFBSceneSafeAreaHookIfNeeded(void) {
+    Class fbSceneClass = NSClassFromString(@"FBScene");
+    if (!fbSceneClass) return;
+
+    SEL liveContainerSel = NSSelectorFromString(@"hook__performUpdateWithoutActivation:");
+    SEL rawSel = NSSelectorFromString(@"_performUpdateWithoutActivation:");
+    Method liveContainerMethod = class_getInstanceMethod(fbSceneClass, liveContainerSel);
+    if (liveContainerMethod) {
+        IMP current = method_getImplementation(liveContainerMethod);
+        if (current == (IMP)hook_FBScene_liveContainerPerformUpdate ||
+            current == (IMP)hook_FBScene_performUpdateWithoutActivation) {
+            gFBSceneSafeAreaHookMode = 2;
+            return;
+        }
+        orig_FBScene_liveContainerHook = (LCFBSceneUpdateIMP)method_setImplementation(liveContainerMethod, (IMP)hook_FBScene_liveContainerPerformUpdate);
+        gFBSceneSafeAreaHookMode = 2;
+        return;
+    }
+
+    if (gFBSceneSafeAreaHookMode != 0) return;
+    Method rawMethod = class_getInstanceMethod(fbSceneClass, rawSel);
+    if (!rawMethod) return;
+    IMP current = method_getImplementation(rawMethod);
+    if (current == (IMP)hook_FBScene_performUpdateWithoutActivation) {
+        gFBSceneSafeAreaHookMode = 1;
+        return;
+    }
+    orig_FBScene_performUpdate = (LCFBSceneUpdateIMP)method_setImplementation(rawMethod, (IMP)hook_FBScene_performUpdateWithoutActivation);
+    gFBSceneSafeAreaHookMode = 1;
+}
+
+static void LCInstallFullscreenSafeAreaHookIfNeeded(void) {
+    LCInstallFBSceneSafeAreaHookIfNeeded();
+    if (gFullscreenSafeAreaHookInstalled) return;
+    Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
+    if (!dvcCls) return;
+    SEL sel = NSSelectorFromString(@"updateVerticalConstraints");
+    Method method = class_getInstanceMethod(dvcCls, sel);
+    if (!method) return;
+    IMP current = method_getImplementation(method);
+    if (current == (IMP)hook_DecoratedVC_updateVerticalConstraints) {
+        gFullscreenSafeAreaHookInstalled = YES;
+        return;
+    }
+    orig_DecoratedVC_updateVerticalConstraints = (void (*)(id, SEL))method_setImplementation(method, (IMP)hook_DecoratedVC_updateVerticalConstraints);
+    gFullscreenSafeAreaHookInstalled = YES;
+}
+
 - (BOOL)isActiveMultitaskTrueFullscreen {
     if (!gIsMultitaskHostMode) return NO;
     id gnoix = LCGnoixBridge();
@@ -4263,6 +4607,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
             ((void (*)(id, SEL))objc_msgSend)(gnoix, toggleSel);
             BOOL nowMax = NO;
             @try { nowMax = [[gnoix valueForKey:@"isFocusedMaximized"] boolValue]; } @catch (__unused NSException *e) {}
+            LCScheduleMultitaskFullscreenSafeAreaRefresh();
             return nowMax;
         }
     }
@@ -4292,19 +4637,19 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         }
     }
 
+    LCInstallFullscreenSafeAreaHookIfNeeded();
     SEL toggleSel = NSSelectorFromString(@"toggleDockCollapse");
     if ([dockMgr respondsToSelector:toggleSel]) {
         [dockMgr performSelector:toggleSel];
-        // 确保原版 Dock 在 updateDockFrame 后仍保持隐藏，并同步刷新所有子进程约束
+        // toggleDockCollapse 会异步切 isCollapsed，并在 notifyDockCollapseChanged 里调用 updateVerticalConstraints。
+        // 这里再补一次约束刷新和安全区同步，覆盖手动开关与动画结束后的最终布局。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             LCHideLCMultitaskDockWindow(dockMgr);
-            SEL updateVertSel = NSSelectorFromString(@"updateVerticalConstraints");
-            for (UIViewController *dvc in [self allActiveDecoratedSceneVCs]) {
-                if ([dvc respondsToSelector:updateVertSel]) {
-                    [dvc performSelector:updateVertSel];
-                }
-            }
+            LCUpdateVerticalConstraintsForAllDecoratedWindows();
+            LCScheduleMultitaskFullscreenSafeAreaRefresh();
         });
+    } else {
+        LCScheduleMultitaskFullscreenSafeAreaRefresh();
     }
     return targetCollapsed;
 }
@@ -6118,6 +6463,15 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
         }
     }
 
+    LCInstallFullscreenSafeAreaHookIfNeeded();
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIDeviceOrientationDidChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+        if (!gIsMultitaskHostMode) return;
+        LCScheduleMultitaskFullscreenSafeAreaRefresh();
+    }];
+
     // 监听 GnoixMultitaskBridge 状态广播（0ms 事件驱动刷新，无需等待定时器）
     [[NSNotificationCenter defaultCenter] addObserverForName:@"GnoixMultitaskSessionsDidChange"
                                                       object:nil
@@ -6164,10 +6518,15 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                     LCHideLCMultitaskDockWindow(dockMgr);
                 }
                 LCActivateMultitaskHostSwitcherIfNeeded(YES);
+                LCInstallFullscreenSafeAreaHookIfNeeded();
                 // 若用户持久化开启了全局完全全屏（preferMultitaskFullscreen），重启 LC 后自动恢复全屏状态
                 BOOL collapsed = NO;
                 @try { collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue]; } @catch (__unused NSException *e) {}
                 BOOL preferFullscreen = LCSharedPreferMultitaskFullscreen();
+                if (preferFullscreen) {
+                    // 先最大化，再折叠 Dock。LiveContainer 只有在 isCollapsed && isMaximized 时才会隐藏顶栏并铺满全屏。
+                    LCMaximizeAllDecoratedSceneWindows();
+                }
                 if (dockMgr && preferFullscreen && !collapsed) {
                     SEL toggleSel = NSSelectorFromString(@"toggleDockCollapse");
                     if ([dockMgr respondsToSelector:toggleSel]) {
@@ -6175,19 +6534,15 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                         collapsed = YES;
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             LCHideLCMultitaskDockWindow(dockMgr);
+                            LCUpdateVerticalConstraintsForAllDecoratedWindows();
+                            LCScheduleMultitaskFullscreenSafeAreaRefresh();
                         });
                     }
                 }
-                if ((collapsed || preferFullscreen) && deepSync) {
-                    LCSwitcher *mgr = [LCSwitcher sharedManager];
-                    for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
-                        @try {
-                            BOOL isMax = [[dvc valueForKey:@"isMaximized"] boolValue];
-                            if (!isMax && [dvc respondsToSelector:NSSelectorFromString(@"maximizeWindow")]) {
-                                [dvc performSelector:NSSelectorFromString(@"maximizeWindow")];
-                            }
-                        } @catch (__unused NSException *e) {}
-                    }
+                // 全屏时强制把宿主安全区写进场景。窗口模式不反复推场景更新。
+                // 不在定时器里反复调用 updateVerticalConstraints，避免每 2 秒重播 0.3s 约束动画。
+                if (collapsed || preferFullscreen) {
+                    LCRefreshAllMultitaskFullscreenSafeAreas(YES);
                 }
             } else if (gIsMultitaskHostMode) {
                 LCActivateMultitaskHostSwitcherIfNeeded(NO);
