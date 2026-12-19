@@ -689,6 +689,326 @@ static void LCApplyScreenScaleNow(void) {
 
 @end
 
+// MARK: - 多任务窗口发现 / 身份匹配（兼容快捷指令唤起与多容器）
+
+static NSString *LCNormalizedIdentity(NSString *value) {
+    if (![value isKindOfClass:[NSString class]] || value.length == 0) return @"";
+    return value.lowercaseString;
+}
+
+static BOOL LCIdentityEquals(NSString *a, NSString *b) {
+    NSString *left = LCNormalizedIdentity(a);
+    NSString *right = LCNormalizedIdentity(b);
+    return left.length > 0 && [left isEqualToString:right];
+}
+
+static id LCSafeValueForKey(id object, NSString *key) {
+    if (!object || key.length == 0) return nil;
+    @try {
+        return [object valueForKey:key];
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+static NSString *LCStringValueForKey(id object, NSString *key) {
+    id value = LCSafeValueForKey(object, key);
+    return [value isKindOfClass:[NSString class]] ? (NSString *)value : @"";
+}
+
+static NSString *LCDecoratedVCDataUUID(UIViewController *vc) {
+    return LCStringValueForKey(vc, @"dataUUID");
+}
+
+static NSString *LCDecoratedVCBundleId(UIViewController *vc) {
+    id appSceneVC = LCSafeValueForKey(vc, @"appSceneVC");
+    NSString *bundleId = LCStringValueForKey(appSceneVC, @"bundleId");
+    if (bundleId.length) return bundleId;
+    return LCStringValueForKey(vc, @"bundleId");
+}
+
+static NSArray<NSString *> *LCAppContainerFolderNames(LCSwitcherAppInfo *app) {
+    if (!app) return @[];
+    static NSCache<NSString *, NSArray<NSString *> *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 256;
+    });
+
+    NSString *cacheKey = app.appPath.length ? app.appPath : (app.folderName ?: @"");
+    NSArray<NSString *> *cached = cacheKey.length ? [cache objectForKey:cacheKey] : nil;
+    if (cached) return cached;
+
+    NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+    if (app.dataUUID.length) [names addObject:app.dataUUID];
+
+    NSString *plistPath = app.appPath.length ? [app.appPath stringByAppendingPathComponent:@"LCAppInfo.plist"] : nil;
+    NSDictionary *info = plistPath.length ? [NSDictionary dictionaryWithContentsOfFile:plistPath] : nil;
+    id plistUUID = info[@"LCDataUUID"];
+    if ([plistUUID isKindOfClass:[NSString class]] && [(NSString *)plistUUID length]) {
+        [names addObject:plistUUID];
+    }
+    id containers = info[@"LCContainers"];
+    if ([containers isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)containers) {
+            NSString *folder = nil;
+            if ([item isKindOfClass:[NSDictionary class]]) {
+                id value = ((NSDictionary *)item)[@"folderName"];
+                if ([value isKindOfClass:[NSString class]]) folder = value;
+            } else if ([item isKindOfClass:[NSString class]]) {
+                folder = (NSString *)item;
+            }
+            if (folder.length) [names addObject:folder];
+        }
+    }
+
+    NSArray<NSString *> *result = names.array ?: @[];
+    if (cacheKey.length) [cache setObject:result forKey:cacheKey];
+    return result;
+}
+
+static BOOL LCDecoratedVCMatchesApp(UIViewController *vc, LCSwitcherAppInfo *app) {
+    if (!vc || !app) return NO;
+
+    NSString *vcUUID = LCDecoratedVCDataUUID(vc);
+    if (vcUUID.length) {
+        if (LCIdentityEquals(vcUUID, app.dataUUID)) return YES;
+        for (NSString *container in LCAppContainerFolderNames(app)) {
+            if (LCIdentityEquals(vcUUID, container)) return YES;
+        }
+    }
+
+    NSString *vcBundleId = LCDecoratedVCBundleId(vc);
+    if (vcBundleId.length) {
+        if (LCIdentityEquals(vcBundleId, app.folderName) || LCIdentityEquals(vcBundleId, app.bundleId)) {
+            return YES;
+        }
+        NSString *folderName = app.folderName ?: @"";
+        if (folderName.length > 4 && [folderName.lowercaseString hasSuffix:@".app"]) {
+            NSString *trimmed = [folderName substringToIndex:folderName.length - 4];
+            if (LCIdentityEquals(vcBundleId, trimmed)) return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LCIdentitySetContainsValue(NSSet<NSString *> *set, NSString *value) {
+    if (set.count == 0 || value.length == 0) return NO;
+    if ([set containsObject:value]) return YES;
+    NSString *lower = value.lowercaseString;
+    if (lower.length && [set containsObject:lower]) return YES;
+    for (NSString *item in set) {
+        if ([item isKindOfClass:[NSString class]] && [item caseInsensitiveCompare:value] == NSOrderedSame) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LCRunningSetContainsApp(NSSet<NSString *> *set, LCSwitcherAppInfo *app) {
+    if (set.count == 0 || !app) return NO;
+    if (LCIdentitySetContainsValue(set, app.dataUUID)) return YES;
+    if (LCIdentitySetContainsValue(set, app.folderName)) return YES;
+    if (LCIdentitySetContainsValue(set, app.bundleId)) return YES;
+    for (NSString *container in LCAppContainerFolderNames(app)) {
+        if (LCIdentitySetContainsValue(set, container)) return YES;
+    }
+    return NO;
+}
+
+static BOOL LCAppMatchesFocusedIdentity(LCSwitcherAppInfo *app, NSString *focusedIdentity) {
+    if (!app || focusedIdentity.length == 0) return NO;
+    if (LCIdentityEquals(app.dataUUID, focusedIdentity)) return YES;
+    if (LCIdentityEquals(app.folderName, focusedIdentity)) return YES;
+    if (LCIdentityEquals(app.bundleId, focusedIdentity)) return YES;
+    for (NSString *container in LCAppContainerFolderNames(app)) {
+        if (LCIdentityEquals(container, focusedIdentity)) return YES;
+    }
+    return NO;
+}
+
+static void LCInsertRunningIdentityKeys(NSMutableSet<NSString *> *set, LCSwitcherAppInfo *app, UIViewController *vc) {
+    if (!set) return;
+    NSString *vcUUID = LCDecoratedVCDataUUID(vc);
+    if (vcUUID.length) {
+        [set addObject:vcUUID];
+        [set addObject:vcUUID.lowercaseString];
+    }
+    if (!app) return;
+    if (app.dataUUID.length) {
+        [set addObject:app.dataUUID];
+        [set addObject:app.dataUUID.lowercaseString];
+    }
+    if (app.folderName.length) {
+        [set addObject:app.folderName];
+        [set addObject:app.folderName.lowercaseString];
+    }
+    if (app.bundleId.length) {
+        [set addObject:app.bundleId];
+        [set addObject:app.bundleId.lowercaseString];
+    }
+}
+
+static LCSwitcherAppInfo *LCFindAppMatchingDecoratedVC(NSArray<LCSwitcherAppInfo *> *apps, UIViewController *vc) {
+    for (LCSwitcherAppInfo *app in apps) {
+        if (LCDecoratedVCMatchesApp(vc, app)) return app;
+    }
+    return nil;
+}
+
+static BOOL LCDecoratedVCIsLive(UIViewController *vc) {
+    if (!vc) return NO;
+
+    BOOL queried = NO;
+    NSString *uuid = LCDecoratedVCDataUUID(vc);
+    Class mmCls = LCFindHostClass(@"MultitaskManager");
+    SEL isUsingSel = NSSelectorFromString(@"isUsingWithContainer:");
+    if (mmCls && ![mmCls respondsToSelector:isUsingSel]) {
+        isUsingSel = NSSelectorFromString(@"isUsing:");
+    }
+    if (mmCls && [mmCls respondsToSelector:isUsingSel] && uuid.length) {
+        queried = YES;
+        @try {
+            BOOL usingNow = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(mmCls, isUsingSel, uuid);
+            if (usingNow) return YES;
+        } @catch (__unused NSException *e) {}
+    }
+
+    id appSceneVC = LCSafeValueForKey(vc, @"appSceneVC");
+    SEL runningSel = NSSelectorFromString(@"isAppRunning");
+    if (appSceneVC && [appSceneVC respondsToSelector:runningSel]) {
+        queried = YES;
+        @try {
+            BOOL running = ((BOOL (*)(id, SEL))objc_msgSend)(appSceneVC, runningSel);
+            if (running) return YES;
+        } @catch (__unused NSException *e) {}
+    }
+
+    BOOL terminationRequested = NO;
+    @try {
+        terminationRequested = [[vc valueForKey:@"isAppTerminationRequested"] boolValue];
+    } @catch (__unused NSException *e) {}
+    if (terminationRequested) return NO;
+
+    BOOL viewAttached = (vc.view.superview != nil && vc.view.window != nil);
+    BOOL viewVisible = viewAttached && !vc.view.hidden && vc.view.alpha > 0.1;
+    NSInteger pid = 0;
+    if (appSceneVC) {
+        @try { pid = [[appSceneVC valueForKey:@"pid"] integerValue]; } @catch (__unused NSException *e) {}
+    }
+    // 启动瞬间 MultitaskManager 可能尚未 register，且 pid 仍为 0。
+    // 仅在可见且尚未拿到 pid 时视为启动中；进程已退出的窗口不再标记为运行。
+    if (queried) {
+        return viewVisible && pid <= 0;
+    }
+    return viewAttached;
+}
+
+static UIViewController *LCDecoratedVCFromHostedView(UIView *view, Class dvcCls) {
+    if (!view) return nil;
+
+    UIResponder *responder = view.nextResponder;
+    for (NSInteger hops = 0; responder && hops < 8; hops++) {
+        if ([responder isKindOfClass:[UIViewController class]] &&
+            (!dvcCls || [responder isKindOfClass:dvcCls])) {
+            return (UIViewController *)responder;
+        }
+        responder = responder.nextResponder;
+    }
+
+    @try {
+        if ([view respondsToSelector:@selector(delegate)]) {
+            id delegate = [(id)view valueForKey:@"delegate"];
+            if ([delegate isKindOfClass:[UIViewController class]] &&
+                (!dvcCls || [delegate isKindOfClass:dvcCls])) {
+                return (UIViewController *)delegate;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static void LCAppendDecoratedVCIfNeeded(NSMutableArray<UIViewController *> *result, UIViewController *vc, Class dvcCls) {
+    if (!result || !vc || !dvcCls || ![vc isKindOfClass:dvcCls]) return;
+    if (vc.view.superview == nil || vc.view.window == nil) return;
+    if ([result containsObject:vc]) return;
+    [result addObject:vc];
+}
+
+static NSArray<UIViewController *> *LCCollectActiveDecoratedSceneVCs(void) {
+    NSMutableArray<UIViewController *> *result = [NSMutableArray array];
+    Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
+    if (!dvcCls) return result;
+
+    Class dockMgrCls = LCFindHostClass(@"MultitaskDockManager");
+    if (dockMgrCls && [dockMgrCls respondsToSelector:@selector(shared)]) {
+        id dockMgr = nil;
+        @try { dockMgr = [dockMgrCls valueForKey:@"shared"]; } @catch (__unused NSException *e) {}
+        @try {
+            UIView *hostView = LCSafeValueForKey(dockMgr, @"windowHostingView");
+            if ([hostView isKindOfClass:[UIView class]]) {
+                for (UIView *sub in hostView.subviews) {
+                    UIViewController *vc = LCDecoratedVCFromHostedView(sub, dvcCls);
+                    LCAppendDecoratedVCIfNeeded(result, vc, dvcCls);
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+            if (!win.rootViewController) continue;
+            NSMutableArray<UIViewController *> *queue = [NSMutableArray arrayWithObject:win.rootViewController];
+            NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+            while (queue.count > 0) {
+                UIViewController *vc = queue.firstObject;
+                [queue removeObjectAtIndex:0];
+                NSValue *token = [NSValue valueWithNonretainedObject:vc];
+                if ([visited containsObject:token]) continue;
+                [visited addObject:token];
+                LCAppendDecoratedVCIfNeeded(result, vc, dvcCls);
+                if (vc.presentedViewController) [queue addObject:vc.presentedViewController];
+                [queue addObjectsFromArray:vc.childViewControllers];
+            }
+        }
+    }
+    return result;
+}
+
+static UIViewController *LCFindLiveDecoratedVCForApp(LCSwitcherAppInfo *app, NSString *preferredUUID) {
+    if (!app) return nil;
+    UIViewController *fallback = nil;
+    for (UIViewController *vc in LCCollectActiveDecoratedSceneVCs()) {
+        if (!LCDecoratedVCIsLive(vc) || !LCDecoratedVCMatchesApp(vc, app)) continue;
+        if (preferredUUID.length && LCIdentityEquals(LCDecoratedVCDataUUID(vc), preferredUUID)) {
+            return vc;
+        }
+        if (!fallback) fallback = vc;
+    }
+    return fallback;
+}
+
+static void LCRecordLiveDecoratedVC(NSMutableSet<NSString *> *runningKeys,
+                                    NSArray<LCSwitcherAppInfo *> *apps,
+                                    UIViewController *vc) {
+    if (!runningKeys || !LCDecoratedVCIsLive(vc)) return;
+    LCSwitcherAppInfo *app = LCFindAppMatchingDecoratedVC(apps, vc);
+    LCInsertRunningIdentityKeys(runningKeys, app, vc);
+}
+
+static NSString *LCForegroundIdentityForDecoratedVC(UIViewController *vc, NSArray<LCSwitcherAppInfo *> *apps) {
+    if (!vc) return nil;
+    LCSwitcherAppInfo *app = LCFindAppMatchingDecoratedVC(apps, vc);
+    if (app.dataUUID.length) return app.dataUUID;
+    if (app.folderName.length) return app.folderName;
+    NSString *uuid = LCDecoratedVCDataUUID(vc);
+    if (uuid.length) return uuid;
+    NSString *bundleId = LCDecoratedVCBundleId(vc);
+    return bundleId.length ? bundleId : nil;
+}
+
 // MARK: - 单任务悬浮微珠视图 (LCSwitcherBeadView)
 
 @interface LCSwitcherBeadView : UIView
@@ -2211,12 +2531,12 @@ static void LCApplyScreenScaleNow(void) {
             int rankA = 3;
             int rankB = 3;
             if (gIsMultitaskHostMode) {
-                if (foregroundUUID.length && [a.dataUUID isEqualToString:foregroundUUID]) rankA = 0;
-                else if ([runningUUIDs containsObject:a.dataUUID]) rankA = 1;
+                if (LCAppMatchesFocusedIdentity(a, foregroundUUID)) rankA = 0;
+                else if (LCRunningSetContainsApp(runningUUIDs, a)) rankA = 1;
                 else if ([pinnedFolders containsObject:a.folderName]) rankA = 2;
 
-                if (foregroundUUID.length && [b.dataUUID isEqualToString:foregroundUUID]) rankB = 0;
-                else if ([runningUUIDs containsObject:b.dataUUID]) rankB = 1;
+                if (LCAppMatchesFocusedIdentity(b, foregroundUUID)) rankB = 0;
+                else if (LCRunningSetContainsApp(runningUUIDs, b)) rankB = 1;
                 else if ([pinnedFolders containsObject:b.folderName]) rankB = 2;
             } else {
                 if (runningFolder.length && [a.folderName isEqualToString:runningFolder]) rankA = 0;
@@ -2247,8 +2567,8 @@ static void LCApplyScreenScaleNow(void) {
             BOOL isForeground = NO;
             BOOL isRunning = NO;
             if (gIsMultitaskHostMode) {
-                isForeground = (foregroundUUID.length > 0 && app.dataUUID.length > 0 && [app.dataUUID isEqualToString:foregroundUUID]);
-                isRunning = isForeground || (app.dataUUID.length > 0 && [runningUUIDs containsObject:app.dataUUID]);
+                isForeground = LCAppMatchesFocusedIdentity(app, foregroundUUID);
+                isRunning = isForeground || LCRunningSetContainsApp(runningUUIDs, app);
             } else {
                 isForeground = (runningFolder.length > 0 && [app.folderName isEqualToString:runningFolder]);
                 isRunning = isForeground;
@@ -2273,8 +2593,8 @@ static void LCApplyScreenScaleNow(void) {
                     BOOL isForeground = NO;
                     BOOL isRunning = NO;
                     if (gIsMultitaskHostMode) {
-                        isForeground = (foregroundUUID.length > 0 && app.dataUUID.length > 0 && [app.dataUUID isEqualToString:foregroundUUID]);
-                        isRunning = isForeground || (app.dataUUID.length > 0 && [runningUUIDs containsObject:app.dataUUID]);
+                        isForeground = LCAppMatchesFocusedIdentity(app, foregroundUUID);
+                        isRunning = isForeground || LCRunningSetContainsApp(runningUUIDs, app);
                     } else {
                         isForeground = (runningFolder.length > 0 && [app.folderName isEqualToString:runningFolder]);
                         isRunning = isForeground;
@@ -3332,10 +3652,10 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 
     for (LCSwitcherAppInfo *app in _apps) {
         if (!_runningUUIDs.count) continue;
-        if (![_runningUUIDs containsObject:app.dataUUID ?: @""]) continue;
+        if (!LCRunningSetContainsApp(_runningUUIDs, app)) continue;
 
-        BOOL active = _focusedUUID.length > 0 && [app.dataUUID isEqualToString:_focusedUUID];
-        UIImage *preview = self.previews[app.dataUUID ?: @""];
+        BOOL active = LCAppMatchesFocusedIdentity(app, _focusedUUID);
+        UIImage *preview = self.previews[app.dataUUID ?: @""] ?: self.previews[app.folderName ?: @""] ?: self.previews[app.bundleId ?: @""];
         LCTaskCardView *card = [[LCTaskCardView alloc] initWithApp:app active:active preview:preview];
         card.previewShell.tag = 1;
         [card addTarget:self action:@selector(handleCardTap:) forControlEvents:UIControlEventTouchUpInside];
@@ -3354,7 +3674,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         button.tag = (NSInteger)i;
         button.artwork.image = app.icon;
         button.accessibilityLabel = app.name.length ? app.name : app.folderName;
-        button.runningDot.hidden = !(_runningUUIDs.count && [_runningUUIDs containsObject:app.dataUUID ?: @""]);
+        button.runningDot.hidden = !(_runningUUIDs.count && LCRunningSetContainsApp(_runningUUIDs, app));
         [button addTarget:self action:@selector(handleDockTap:) forControlEvents:UIControlEventTouchUpInside];
         [_dockScroll addSubview:button];
         [_dockButtons addObject:button];
@@ -3363,7 +3683,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     _selectedIndex = 0;
     if (_focusedUUID.length) {
         for (NSUInteger i = 0; i < _cards.count; i++) {
-            if ([_cards[i].app.dataUUID isEqualToString:_focusedUUID]) { _selectedIndex = i; break; }
+            if (LCAppMatchesFocusedIdentity(_cards[i].app, _focusedUUID)) { _selectedIndex = i; break; }
         }
     }
 
@@ -4101,24 +4421,10 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         } else {
             UIViewController *topDVC = [self topmostVisibleDecoratedSceneVC];
             if (topDVC) {
-                @try {
-                    foregroundUUID = [topDVC valueForKey:@"dataUUID"];
-                } @catch (__unused NSException *e) {}
+                foregroundUUID = LCForegroundIdentityForDecoratedVC(topDVC, apps);
             }
-            Class mmCls = LCFindHostClass(@"MultitaskManager");
-            SEL isUsingSel = NSSelectorFromString(@"isUsingWithContainer:");
             for (UIViewController *vc in [self allActiveDecoratedSceneVCs]) {
-                @try {
-                    NSString *uuid = [vc valueForKey:@"dataUUID"];
-                    if (!uuid.length) continue;
-                    BOOL usingNow = YES;
-                    if (mmCls && [mmCls respondsToSelector:isUsingSel]) {
-                        usingNow = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(mmCls, isUsingSel, uuid);
-                    }
-                    if (usingNow) {
-                        [runningUUIDs addObject:uuid];
-                    }
-                } @catch (__unused NSException *e) {}
+                LCRecordLiveDecoratedVC(runningUUIDs, apps, vc);
             }
         }
     }
@@ -4138,41 +4444,21 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 }
 
 - (NSArray<UIViewController *> *)allActiveDecoratedSceneVCs {
-    NSMutableArray<UIViewController *> *result = [NSMutableArray array];
-    Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
-    if (!dvcCls) return result;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *win in ((UIWindowScene *)scene).windows) {
-            if (!win.rootViewController) continue;
-            NSMutableArray<UIViewController *> *q = [NSMutableArray arrayWithObject:win.rootViewController];
-            while (q.count > 0) {
-                UIViewController *vc = q.firstObject;
-                [q removeObjectAtIndex:0];
-                if ([vc isKindOfClass:dvcCls] && vc.view.superview != nil && vc.view.window != nil) {
-                    [result addObject:vc];
-                }
-                if (vc.presentedViewController) [q addObject:vc.presentedViewController];
-                [q addObjectsFromArray:vc.childViewControllers];
-            }
-        }
-    }
-    return result;
+    return LCCollectActiveDecoratedSceneVCs();
 }
 
 - (nullable UIViewController *)topmostVisibleDecoratedSceneVC {
     Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
     Class dockMgrCls = LCFindHostClass(@"MultitaskDockManager");
     if (dockMgrCls && [dockMgrCls respondsToSelector:@selector(shared)]) {
-        id dockMgr = [dockMgrCls valueForKey:@"shared"];
+        id dockMgr = nil;
+        @try { dockMgr = [dockMgrCls valueForKey:@"shared"]; } @catch (__unused NSException *e) {}
         @try {
-            UIView *hostView = [dockMgr valueForKey:@"windowHostingView"];
+            UIView *hostView = LCSafeValueForKey(dockMgr, @"windowHostingView");
             for (UIView *sub in [hostView.subviews reverseObjectEnumerator]) {
                 if (sub.hidden || sub.alpha < 0.1) continue;
-                UIResponder *r = sub.nextResponder;
-                if ([r isKindOfClass:[UIViewController class]] && (!dvcCls || [r isKindOfClass:dvcCls])) {
-                    return (UIViewController *)r;
-                }
+                UIViewController *vc = LCDecoratedVCFromHostedView(sub, dvcCls);
+                if (vc) return vc;
             }
         } @catch (__unused NSException *e) {}
     }
@@ -4212,6 +4498,9 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
         targetUUID = info[@"LCDataUUID"] ?: @"";
     }
+    UIViewController *matchedVC = LCFindLiveDecoratedVCForApp(app, targetUUID);
+    NSString *matchedUUID = LCDecoratedVCDataUUID(matchedVC);
+    if (matchedUUID.length) targetUUID = matchedUUID;
     id gnoix = LCGnoixBridge();
     if (gnoix && targetUUID.length) {
         SEL termSel = NSSelectorFromString(@"terminateSessionWithDataUUID:");
@@ -4222,15 +4511,11 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     }
     SEL closeSel = NSSelectorFromString(@"closeWindow");
     for (UIViewController *vc in [self allActiveDecoratedSceneVCs]) {
-        @try {
-            NSString *uuid = [vc valueForKey:@"dataUUID"];
-            if (targetUUID.length && [uuid isEqualToString:targetUUID]) {
-                if ([vc respondsToSelector:closeSel]) {
-                    [vc performSelector:closeSel];
-                }
-                break;
-            }
-        } @catch (__unused NSException *e) {}
+        if (!LCDecoratedVCMatchesApp(vc, app)) continue;
+        if ([vc respondsToSelector:closeSel]) {
+            [vc performSelector:closeSel];
+        }
+        break;
     }
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -4436,26 +4721,10 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         // 原版 LiveContainer 多任务：从 DecoratedAppSceneViewController 收集所有运行中应用及其前台焦点
         UIViewController *topDVC = [self topmostVisibleDecoratedSceneVC];
         if (topDVC) {
-            @try {
-                id uuid = [topDVC valueForKey:@"dataUUID"];
-                if ([uuid isKindOfClass:[NSString class]]) focusedUUID = uuid;
-            } @catch (__unused NSException *e) {}
+            focusedUUID = LCForegroundIdentityForDecoratedVC(topDVC, apps);
         }
-        Class mmCls = LCFindHostClass(@"MultitaskManager");
-        SEL isUsingSel = NSSelectorFromString(@"isUsingWithContainer:");
         for (UIViewController *vc in [self allActiveDecoratedSceneVCs]) {
-            @try {
-                NSString *uuid = [vc valueForKey:@"dataUUID"];
-                if (!uuid.length) continue;
-                BOOL usingNow = YES;
-                if (mmCls && [mmCls respondsToSelector:isUsingSel]) {
-                    BOOL (*fn)(id, SEL, NSString *) = (BOOL (*)(id, SEL, NSString *))objc_msgSend;
-                    usingNow = fn(mmCls, isUsingSel, uuid);
-                }
-                if (usingNow) {
-                    [runningUUIDs addObject:uuid];
-                }
-            } @catch (__unused NSException *e) {}
+            LCRecordLiveDecoratedVC(runningUUIDs, apps, vc);
         }
     }
     NSMutableDictionary<NSString *, UIImage *> *previews = [NSMutableDictionary dictionary];
@@ -4473,8 +4742,13 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         // 原版 LiveContainer：直接截取对应 DecoratedAppSceneViewController 的画面作为卡片预览
         for (UIViewController *vc in [self allActiveDecoratedSceneVCs]) {
             @try {
-                NSString *uuid = [vc valueForKey:@"dataUUID"];
-                if (!uuid.length || ![runningUUIDs containsObject:uuid]) continue;
+                if (!LCDecoratedVCIsLive(vc)) continue;
+                LCSwitcherAppInfo *matchedApp = LCFindAppMatchingDecoratedVC(apps, vc);
+                if (matchedApp && !LCRunningSetContainsApp(runningUUIDs, matchedApp)) continue;
+                if (!matchedApp) {
+                    NSString *uuid = LCDecoratedVCDataUUID(vc);
+                    if (!uuid.length || !LCIdentitySetContainsValue(runningUUIDs, uuid)) continue;
+                }
                 UIView *v = vc.isViewLoaded ? vc.view : nil;
                 if (!v || v.bounds.size.width < 16 || v.bounds.size.height < 16) continue;
                 UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
@@ -4486,7 +4760,12 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
                         [v.layer renderInContext:ctx.CGContext];
                     }
                 }];
-                if (snap) previews[uuid] = snap;
+                if (!snap) continue;
+                NSString *uuid = LCDecoratedVCDataUUID(vc);
+                if (uuid.length) previews[uuid] = snap;
+                if (matchedApp.dataUUID.length) previews[matchedApp.dataUUID] = snap;
+                if (matchedApp.folderName.length) previews[matchedApp.folderName] = snap;
+                if (matchedApp.bundleId.length) previews[matchedApp.bundleId] = snap;
             } @catch (__unused NSException *e) {}
         }
     }
@@ -4506,14 +4785,15 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         } @catch (__unused NSException *e) {}
     } else {
         UIViewController *topDVC = [self topmostVisibleDecoratedSceneVC];
+        if (topDVC && LCDecoratedVCMatchesApp(topDVC, app)) {
+            [self dismissTaskSwitcherAnimated:YES];
+            return;
+        }
         if (topDVC) {
-            @try {
-                id value = [topDVC valueForKey:@"dataUUID"];
-                if ([value isKindOfClass:[NSString class]]) focused = value;
-            } @catch (__unused NSException *e) {}
+            focused = LCForegroundIdentityForDecoratedVC(topDVC, @[app]);
         }
     }
-    if (focused.length && [app.dataUUID isEqualToString:focused]) {
+    if (focused.length && LCAppMatchesFocusedIdentity(app, focused)) {
         [self dismissTaskSwitcherAnimated:YES];
         return;
     }
@@ -4525,24 +4805,20 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         return;
     }
     // 原版 LiveContainer 多任务：若目标应用已在运行，直接把对应窗口置顶显示
-    if (gIsMultitaskHostMode && !gnoix && app.dataUUID.length) {
-        for (UIViewController *vc in [self allActiveDecoratedSceneVCs]) {
-            @try {
-                NSString *uuid = [vc valueForKey:@"dataUUID"];
-                if ([uuid isEqualToString:app.dataUUID]) {
-                    [self dismissTaskSwitcherAnimated:YES];
-                    vc.view.hidden = NO;
-                    vc.view.alpha = 1.0;
-                    if (vc.view.superview) {
-                        [vc.view.superview bringSubviewToFront:vc.view];
-                    }
-                    SEL restoreSel = NSSelectorFromString(@"restoreWindow");
-                    if ([vc respondsToSelector:restoreSel]) {
-                        [vc performSelector:restoreSel];
-                    }
-                    return;
-                }
-            } @catch (__unused NSException *e) {}
+    if (gIsMultitaskHostMode && !gnoix) {
+        UIViewController *vc = LCFindLiveDecoratedVCForApp(app, app.dataUUID);
+        if (vc) {
+            [self dismissTaskSwitcherAnimated:YES];
+            vc.view.hidden = NO;
+            vc.view.alpha = 1.0;
+            if (vc.view.superview) {
+                [vc.view.superview bringSubviewToFront:vc.view];
+            }
+            SEL restoreSel = NSSelectorFromString(@"restoreWindow");
+            if ([vc respondsToSelector:restoreSel]) {
+                [vc performSelector:restoreSel];
+            }
+            return;
         }
     }
     // 原版 LiveContainer 启动新多任务应用前必须立即同步隐藏 taskSwitcherWindow，
@@ -5127,69 +5403,43 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completion) completion(YES);
                 // 1. 若多任务舞台中已存在该应用窗口，完整恢复（含 alpha/transform/PiP）并置顶
-                Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
-                if (dvcCls && finalUUID.length) {
-                    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-                        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-                        for (UIWindow *win in ((UIWindowScene *)scene).windows) {
-                            if (!win.rootViewController) continue;
-                            NSMutableArray<UIViewController *> *q = [NSMutableArray arrayWithObject:win.rootViewController];
-                            while (q.count > 0) {
-                                UIViewController *vc = q.firstObject;
-                                [q removeObjectAtIndex:0];
-                                if ([vc isKindOfClass:dvcCls] && vc.view.superview != nil && vc.view.window != nil) {
-                                    @try {
-                                        NSString *uuid = [vc valueForKey:@"dataUUID"];
-                                        BOOL stillUsing = YES;
-                                        Class mmCls = LCFindHostClass(@"MultitaskManager");
-                                        SEL isUsingSel = NSSelectorFromString(@"isUsingWithContainer:");
-                                        if (mmCls && [mmCls respondsToSelector:isUsingSel]) {
-                                            stillUsing = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(mmCls, isUsingSel, finalUUID);
-                                        }
-                                        if (stillUsing && [uuid isEqualToString:finalUUID]) {
-                                            BOOL isCurrentlyVisible = (!vc.view.hidden && vc.view.alpha > 0.1);
-                                            BOOL isTopmostVisible = NO;
-                                            if (isCurrentlyVisible && vc.view.superview) {
-                                                for (UIView *sib in [vc.view.superview.subviews reverseObjectEnumerator]) {
-                                                    if (sib.hidden || sib.alpha < 0.1) continue;
-                                                    isTopmostVisible = (sib == vc.view);
-                                                    break;
-                                                }
-                                            }
-                                            if (isCurrentlyVisible && isTopmostVisible) {
-                                                // 已在最前台：点击切换到后台（最小化）
-                                                SEL minSel = NSSelectorFromString(@"minimizeWindow");
-                                                if ([vc respondsToSelector:minSel]) {
-                                                    [vc performSelector:minSel];
-                                                } else {
-                                                    vc.view.hidden = YES;
-                                                }
-                                                return;
-                                            }
-                                            // 在后台或被遮挡：点击切回前台并置顶
-                                            Class pipCls = LCFindHostClass(@"PiPManager");
-                                            if (pipCls && [pipCls respondsToSelector:@selector(shared)]) {
-                                                id pipMgr = [pipCls valueForKey:@"shared"];
-                                                SEL isPiPDecSel = NSSelectorFromString(@"isPiPWithDecoratedVC:");
-                                                if ([pipMgr respondsToSelector:isPiPDecSel]) {
-                                                    BOOL inPiP = ((BOOL (*)(id, SEL, id))objc_msgSend)(pipMgr, isPiPDecSel, vc);
-                                                    if (inPiP) [pipMgr performSelector:NSSelectorFromString(@"stopPiP")];
-                                                }
-                                            }
-                                            vc.view.hidden = NO;
-                                            vc.view.alpha = 1.0;
-                                            vc.view.transform = CGAffineTransformIdentity;
-                                            [vc.view.superview bringSubviewToFront:vc.view];
-                                            [[LCSwitcher sharedManager] ensureWindowAttached];
-                                            return;
-                                        }
-                                    } @catch (__unused NSException *e) {}
-                                }
-                                if (vc.presentedViewController) [q addObject:vc.presentedViewController];
-                                [q addObjectsFromArray:vc.childViewControllers];
-                            }
+                UIViewController *vc = LCFindLiveDecoratedVCForApp(app, finalUUID);
+                if (vc) {
+                    BOOL isCurrentlyVisible = (!vc.view.hidden && vc.view.alpha > 0.1);
+                    BOOL isTopmostVisible = NO;
+                    if (isCurrentlyVisible && vc.view.superview) {
+                        for (UIView *sib in [vc.view.superview.subviews reverseObjectEnumerator]) {
+                            if (sib.hidden || sib.alpha < 0.1) continue;
+                            isTopmostVisible = (sib == vc.view);
+                            break;
                         }
                     }
+                    if (isCurrentlyVisible && isTopmostVisible) {
+                        // 已在最前台：点击切换到后台（最小化）
+                        SEL minSel = NSSelectorFromString(@"minimizeWindow");
+                        if ([vc respondsToSelector:minSel]) {
+                            [vc performSelector:minSel];
+                        } else {
+                            vc.view.hidden = YES;
+                        }
+                        return;
+                    }
+                    // 在后台或被遮挡：点击切回前台并置顶
+                    Class pipCls = LCFindHostClass(@"PiPManager");
+                    if (pipCls && [pipCls respondsToSelector:@selector(shared)]) {
+                        id pipMgr = [pipCls valueForKey:@"shared"];
+                        SEL isPiPDecSel = NSSelectorFromString(@"isPiPWithDecoratedVC:");
+                        if ([pipMgr respondsToSelector:isPiPDecSel]) {
+                            BOOL inPiP = ((BOOL (*)(id, SEL, id))objc_msgSend)(pipMgr, isPiPDecSel, vc);
+                            if (inPiP) [pipMgr performSelector:NSSelectorFromString(@"stopPiP")];
+                        }
+                    }
+                    vc.view.hidden = NO;
+                    vc.view.alpha = 1.0;
+                    vc.view.transform = CGAffineTransformIdentity;
+                    [vc.view.superview bringSubviewToFront:vc.view];
+                    [[LCSwitcher sharedManager] ensureWindowAttached];
+                    return;
                 }
                 // 2. 未打开则先写入 selected / selectedContainer，再直接调用原版 LCUtils.launchMultitaskGuestApp:completionHandler:
                 NSString *requestID = [NSUUID UUID].UUIDString;
@@ -6223,6 +6473,7 @@ static BOOL LCDesktopShortcutIsSwitchURL(NSURL *url) {
 
 static BOOL LCDesktopShortcutConsume(NSURL *url) {
     if (LCDesktopShortcutDispatching) return NO;
+    if (LCIsLiveContainerHostProcess() || LCIsMultitaskExtensionProcess()) return NO;
     if (!LCDesktopShortcutIsSwitchURL(url)) return NO;
 
     NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
@@ -6316,7 +6567,9 @@ static void LCDesktopShortcutOpenURLAction(id self, SEL _cmd, id action, NSDicti
 
 static void LCDesktopShortcutInstallOpenURLHook(void) {
     // 仅在客态进程（存在 LC_HOME_PATH 且非宿主 UI）中挂载，避免干扰宿主自身 URL 路由
+    // LiveContainerMain 在宿主进程也会设置 LC_HOME_PATH，因此必须再排除宿主 / 多任务扩展进程。
     if (!getenv("LC_HOME_PATH") && !getenv("LC_APP_ID")) return;
+    if (LCIsLiveContainerHostProcess() || LCIsMultitaskExtensionProcess()) return;
     if (NSClassFromString(@"GnoixHostUI.GnoixMultitaskBridge") || NSClassFromString(@"GnoixMultitaskBridge")) return;
 
     static dispatch_once_t onceToken;
