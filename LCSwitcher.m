@@ -4249,12 +4249,39 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 // UIKitHooks 里对 FBScene _performUpdateWithoutActivation: 的 hook，它用
 // hostingView.superview.safeAreaInsets 覆盖场景安全区。
 // 全屏后若该 superview 仍报告 top = 0，客态就会把标题栏画到状态栏 / Dynamic Island 上。
-// 这里在无顶栏全屏时，把宿主 window 的真实 safeAreaInsets 补进场景宿主视图的
-// additionalSafeAreaInsets，让 LiveContainer 自己的 hook 把正确安全区传给客态；
+// 这里在无顶栏全屏时，把宿主 window 的真实 safeAreaInsets 补进场景宿主
+// UIViewController.additionalSafeAreaInsets，让 LiveContainer 自己的 hook 把正确安全区传给客态；
 // 窗口模式（顶栏可见）则清掉补偿，避免和顶栏叠出双重顶部留白。
+// additionalSafeAreaInsets 是 UIViewController 属性，不能写在 UIView 上。
 
 static char kLCSwitcherSafeAreaCompensationKey;
-static BOOL LCSetAdditionalSafeAreaCompensation(UIView *view, UIEdgeInsets needed);
+static char kLCSwitcherSafeAreaOwnerKey;
+static BOOL LCSetAdditionalSafeAreaCompensation(UIViewController *vc, UIEdgeInsets needed);
+
+static LCSwitcherOverlayController * _Nullable LCHostOverlayController(void) {
+    LCSwitcher *mgr = [LCSwitcher sharedManager];
+    if (!mgr) return nil;
+    @try {
+        id overlay = [mgr valueForKey:@"overlayController"];
+        if ([overlay isKindOfClass:[LCSwitcherOverlayController class]]) {
+            return (LCSwitcherOverlayController *)overlay;
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static UIViewController * _Nullable LCOwningViewControllerForView(UIView *view) {
+    UIResponder *responder = view;
+    NSUInteger hops = 0;
+    while (responder && hops < 16) {
+        if ([responder isKindOfClass:[UIViewController class]]) {
+            return (UIViewController *)responder;
+        }
+        responder = responder.nextResponder;
+        hops++;
+    }
+    return nil;
+}
 
 static BOOL LCEdgeInsetsAlmostEqual(UIEdgeInsets a, UIEdgeInsets b) {
     return fabs(a.top - b.top) < 0.5 &&
@@ -4332,54 +4359,32 @@ static UIView * _Nullable LCFindSceneHostingSafeAreaView(UIView *root) {
     return nil;
 }
 
-static BOOL LCClearOwnedSafeAreaCompensationInTreeExcept(UIView *root, UIView * _Nullable exceptView) {
-    if (!root) return NO;
-    BOOL changed = NO;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
-    NSUInteger visited = 0;
-    while (queue.count > 0 && visited < 64) {
-        UIView *view = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        visited++;
-        if (view != exceptView) {
-            NSNumber *owned = objc_getAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey);
-            if (owned.boolValue && LCSetAdditionalSafeAreaCompensation(view, UIEdgeInsetsZero)) {
-                changed = YES;
-            }
-        }
-        for (UIView *sub in view.subviews) {
-            [queue addObject:sub];
-        }
-    }
-    return changed;
-}
-
-static BOOL LCSetAdditionalSafeAreaCompensation(UIView *view, UIEdgeInsets needed) {
-    if (!view) return NO;
-    UIEdgeInsets current = view.additionalSafeAreaInsets;
+static BOOL LCSetAdditionalSafeAreaCompensation(UIViewController *vc, UIEdgeInsets needed) {
+    if (!vc) return NO;
+    UIEdgeInsets current = vc.additionalSafeAreaInsets;
     if (LCEdgeInsetsAlmostEqual(current, needed)) {
         if (!LCEdgeInsetsAlmostEqual(needed, UIEdgeInsetsZero)) {
-            objc_setAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(vc, &kLCSwitcherSafeAreaCompensationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         return NO;
     }
-    NSNumber *owned = objc_getAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey);
+    NSNumber *owned = objc_getAssociatedObject(vc, &kLCSwitcherSafeAreaCompensationKey);
     if (LCEdgeInsetsAlmostEqual(needed, UIEdgeInsetsZero) && !owned.boolValue) {
         return NO;
     }
-    view.additionalSafeAreaInsets = needed;
+    vc.additionalSafeAreaInsets = needed;
     if (LCEdgeInsetsAlmostEqual(needed, UIEdgeInsetsZero)) {
-        objc_setAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(vc, &kLCSwitcherSafeAreaCompensationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else {
-        objc_setAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(vc, &kLCSwitcherSafeAreaCompensationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return YES;
 }
 
-static UIEdgeInsets LCMissingSafeAreaCompensationForView(UIView *view, UIEdgeInsets windowInsets) {
-    if (!view) return UIEdgeInsetsZero;
+static UIEdgeInsets LCMissingSafeAreaCompensationForView(UIView *view, UIViewController *vc, UIEdgeInsets windowInsets) {
+    if (!view || !vc) return UIEdgeInsetsZero;
     UIEdgeInsets current = view.safeAreaInsets;
-    UIEdgeInsets additional = view.additionalSafeAreaInsets;
+    UIEdgeInsets additional = vc.additionalSafeAreaInsets;
     UIEdgeInsets base = UIEdgeInsetsMake(MAX(0.0, current.top - additional.top),
                                          MAX(0.0, current.left - additional.left),
                                          MAX(0.0, current.bottom - additional.bottom),
@@ -4478,16 +4483,33 @@ static BOOL LCApplyFullscreenSafeAreaForDecoratedVC(UIViewController *dvc, BOOL 
     [sceneHostView layoutIfNeeded];
     [window layoutIfNeeded];
 
-    // 只补偿 hook 实际读取的那一层，避免父子视图同时加 additionalSafeAreaInsets 造成双重留白
-    BOOL changed = LCClearOwnedSafeAreaCompensationInTreeExcept(sceneHostView, targetHostView);
-    if ([contentView isKindOfClass:[UIView class]] && contentView != sceneHostView) {
-        changed = LCClearOwnedSafeAreaCompensationInTreeExcept(contentView, targetHostView) || changed;
+    UIViewController *ownerVC = LCOwningViewControllerForView(targetHostView);
+    if (!ownerVC && [appSceneVC isKindOfClass:[UIViewController class]]) {
+        ownerVC = (UIViewController *)appSceneVC;
+    }
+    // 只改场景宿主控制器，避免把 additionalSafeAreaInsets 加到 LiveContainer 根控制器上
+    if (ownerVC && ownerVC != appSceneVC && ownerVC.view != targetHostView &&
+        ![ownerVC.view isDescendantOfView:sceneHostView]) {
+        ownerVC = [appSceneVC isKindOfClass:[UIViewController class]] ? (UIViewController *)appSceneVC : nil;
+        targetHostView = sceneHostView;
+    }
+    if (!ownerVC) return NO;
+
+    UIViewController *previousOwner = objc_getAssociatedObject(appSceneVC, &kLCSwitcherSafeAreaOwnerKey);
+    BOOL changed = NO;
+    if (previousOwner && previousOwner != ownerVC) {
+        changed = LCSetAdditionalSafeAreaCompensation(previousOwner, UIEdgeInsetsZero) || changed;
     }
 
     UIEdgeInsets windowInsets = window.safeAreaInsets;
-    UIEdgeInsets needed = fullscreen ? LCMissingSafeAreaCompensationForView(targetHostView, windowInsets) : UIEdgeInsetsZero;
-    if (LCSetAdditionalSafeAreaCompensation(targetHostView, needed)) {
+    UIEdgeInsets needed = fullscreen ? LCMissingSafeAreaCompensationForView(targetHostView, ownerVC, windowInsets) : UIEdgeInsetsZero;
+    if (LCSetAdditionalSafeAreaCompensation(ownerVC, needed)) {
         changed = YES;
+    }
+    if (fullscreen && !LCEdgeInsetsAlmostEqual(needed, UIEdgeInsetsZero)) {
+        objc_setAssociatedObject(appSceneVC, &kLCSwitcherSafeAreaOwnerKey, ownerVC, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (!fullscreen) {
+        objc_setAssociatedObject(appSceneVC, &kLCSwitcherSafeAreaOwnerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     if (changed) {
@@ -4504,11 +4526,8 @@ static BOOL LCApplyFullscreenSafeAreaForDecoratedVC(UIViewController *dvc, BOOL 
 
 static void LCRefreshAllMultitaskFullscreenSafeAreas(BOOL refreshSceneIfChanged) {
     if (!gIsMultitaskHostMode) return;
-    LCSwitcher *mgr = [LCSwitcher sharedManager];
-    NSArray<UIViewController *> *dvcs = nil;
-    if (mgr.overlayController) {
-        dvcs = [mgr.overlayController allActiveDecoratedSceneVCs];
-    }
+    LCSwitcherOverlayController *overlay = LCHostOverlayController();
+    NSArray<UIViewController *> *dvcs = overlay ? [overlay allActiveDecoratedSceneVCs] : nil;
     for (UIViewController *dvc in dvcs) {
         LCApplyFullscreenSafeAreaForDecoratedVC(dvc, refreshSceneIfChanged);
     }
@@ -4525,9 +4544,9 @@ static void LCScheduleMultitaskFullscreenSafeAreaRefresh(void) {
 }
 
 static void LCMaximizeAllDecoratedSceneWindows(void) {
-    LCSwitcher *mgr = [LCSwitcher sharedManager];
-    if (!mgr.overlayController) return;
-    for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
+    LCSwitcherOverlayController *overlay = LCHostOverlayController();
+    if (!overlay) return;
+    for (UIViewController *dvc in [overlay allActiveDecoratedSceneVCs]) {
         @try {
             BOOL isMax = [[dvc valueForKey:@"isMaximized"] boolValue];
             SEL maxSel = NSSelectorFromString(@"maximizeWindow");
@@ -4539,10 +4558,10 @@ static void LCMaximizeAllDecoratedSceneWindows(void) {
 }
 
 static void LCUpdateVerticalConstraintsForAllDecoratedWindows(void) {
-    LCSwitcher *mgr = [LCSwitcher sharedManager];
-    if (!mgr.overlayController) return;
+    LCSwitcherOverlayController *overlay = LCHostOverlayController();
+    if (!overlay) return;
     SEL updateVertSel = NSSelectorFromString(@"updateVerticalConstraints");
-    for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
+    for (UIViewController *dvc in [overlay allActiveDecoratedSceneVCs]) {
         if ([dvc respondsToSelector:updateVertSel]) {
             @try {
                 [dvc performSelector:updateVertSel];
@@ -6472,13 +6491,6 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
 
     LCInstallFullscreenSafeAreaHookIfNeeded();
     [[NSNotificationCenter defaultCenter] addObserverForName:UIDeviceOrientationDidChangeNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(__unused NSNotification *note) {
-        if (!gIsMultitaskHostMode) return;
-        LCScheduleMultitaskFullscreenSafeAreaRefresh();
-    }];
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidChangeStatusBarOrientationNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
