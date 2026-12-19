@@ -10,6 +10,7 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <math.h>
 #import <sys/stat.h>
 #import <signal.h>
 #import <unistd.h>
@@ -3541,6 +3542,8 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 - (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated;
 - (void)resetInactivityTimer;
 - (void)updateLayoutForCanvasSize:(CGSize)size;
+- (NSArray<UIViewController *> *)allActiveDecoratedSceneVCs;
+- (void)refreshAppList;
 
 @end
 
@@ -4237,6 +4240,355 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     });
 }
 
+// MARK: - 多任务完全全屏安全区（刘海 / Dynamic Island）
+//
+// LiveContainer 在 isCollapsed && isMaximized 时隐藏窗口顶栏，并把 DecoratedAppSceneViewController
+// 铺满整个 UIWindow（y = 0）。客态 App 的 safeAreaInsetsPortrait 并不采用
+// updateMaximizedSafeAreaWithSettings: 写入的值：iOS 18+ 的
+// -[AppSceneViewController updateSettingsWithBlock:] 只同步 contentView.frame，真正生效的是
+// UIKitHooks 里对 FBScene _performUpdateWithoutActivation: 的 hook，它用
+// hostingView.superview.safeAreaInsets 覆盖场景安全区。
+// 全屏后若该 superview 仍报告 top = 0，客态就会把标题栏画到状态栏 / Dynamic Island 上。
+// 这里在无顶栏全屏时，把宿主 window 的真实 safeAreaInsets 补进场景宿主视图的
+// additionalSafeAreaInsets，让 LiveContainer 自己的 hook 把正确安全区传给客态；
+// 窗口模式（顶栏可见）则清掉补偿，避免和顶栏叠出双重顶部留白。
+
+static char kLCSwitcherSafeAreaCompensationKey;
+static BOOL LCSetAdditionalSafeAreaCompensation(UIView *view, UIEdgeInsets needed);
+
+static BOOL LCEdgeInsetsAlmostEqual(UIEdgeInsets a, UIEdgeInsets b) {
+    return fabs(a.top - b.top) < 0.5 &&
+           fabs(a.left - b.left) < 0.5 &&
+           fabs(a.bottom - b.bottom) < 0.5 &&
+           fabs(a.right - b.right) < 0.5;
+}
+
+static UIEdgeInsets LCSafeAreaInsetsPortraitFromCurrentInsets(UIEdgeInsets insets, UIInterfaceOrientation orientation) {
+    switch (orientation) {
+        case UIInterfaceOrientationLandscapeLeft:
+            return UIEdgeInsetsMake(insets.left, 0.0, insets.right, insets.bottom);
+        case UIInterfaceOrientationLandscapeRight:
+            return UIEdgeInsetsMake(insets.left, insets.bottom, insets.right, 0.0);
+        default:
+            return insets;
+    }
+}
+
+static BOOL LCMultitaskDockIsCollapsed(void) {
+    id gnoix = LCGnoixBridge();
+    if (gnoix) {
+        @try {
+            if ([gnoix respondsToSelector:NSSelectorFromString(@"isFocusedMaximized")]) {
+                return [[gnoix valueForKey:@"isFocusedMaximized"] boolValue];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    Class dockMgrCls = LCFindHostClass(@"MultitaskDockManager");
+    if (!dockMgrCls || ![dockMgrCls respondsToSelector:@selector(shared)]) return NO;
+    id dockMgr = [dockMgrCls valueForKey:@"shared"];
+    if (!dockMgr) return NO;
+    @try {
+        return [[dockMgr valueForKey:@"isCollapsed"] boolValue];
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static BOOL LCDecoratedVCIsBorderlessFullscreen(UIViewController *dvc) {
+    if (!dvc) return NO;
+    BOOL maximized = NO;
+    @try {
+        maximized = [[dvc valueForKey:@"isMaximized"] boolValue];
+    } @catch (__unused NSException *e) {}
+    if (!maximized) return NO;
+
+    BOOL navHidden = NO;
+    @try {
+        UIView *navBar = [dvc valueForKey:@"navigationBar"];
+        if ([navBar isKindOfClass:[UIView class]]) {
+            navHidden = navBar.hidden || navBar.alpha < 0.01 || navBar.bounds.size.height < 1.0;
+        }
+    } @catch (__unused NSException *e) {}
+
+    return LCMultitaskDockIsCollapsed() || navHidden;
+}
+
+static UIView * _Nullable LCFindSceneHostingSafeAreaView(UIView *root) {
+    if (!root) return nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    NSUInteger visited = 0;
+    while (queue.count > 0 && visited < 48) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        NSString *clsName = NSStringFromClass([view class]);
+        // LiveContainer 的 FBScene hook 读取 hostingView.superview.safeAreaInsets
+        if (([clsName containsString:@"SceneHosting"] || [clsName containsString:@"_UISceneLayerHostContainerView"]) && view.superview) {
+            return view.superview;
+        }
+        for (UIView *sub in view.subviews) {
+            [queue addObject:sub];
+        }
+    }
+    return nil;
+}
+
+static BOOL LCClearOwnedSafeAreaCompensationInTreeExcept(UIView *root, UIView * _Nullable exceptView) {
+    if (!root) return NO;
+    BOOL changed = NO;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    NSUInteger visited = 0;
+    while (queue.count > 0 && visited < 64) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if (view != exceptView) {
+            NSNumber *owned = objc_getAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey);
+            if (owned.boolValue && LCSetAdditionalSafeAreaCompensation(view, UIEdgeInsetsZero)) {
+                changed = YES;
+            }
+        }
+        for (UIView *sub in view.subviews) {
+            [queue addObject:sub];
+        }
+    }
+    return changed;
+}
+
+static BOOL LCSetAdditionalSafeAreaCompensation(UIView *view, UIEdgeInsets needed) {
+    if (!view) return NO;
+    UIEdgeInsets current = view.additionalSafeAreaInsets;
+    if (LCEdgeInsetsAlmostEqual(current, needed)) {
+        if (!LCEdgeInsetsAlmostEqual(needed, UIEdgeInsetsZero)) {
+            objc_setAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return NO;
+    }
+    NSNumber *owned = objc_getAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey);
+    if (LCEdgeInsetsAlmostEqual(needed, UIEdgeInsetsZero) && !owned.boolValue) {
+        return NO;
+    }
+    view.additionalSafeAreaInsets = needed;
+    if (LCEdgeInsetsAlmostEqual(needed, UIEdgeInsetsZero)) {
+        objc_setAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        objc_setAssociatedObject(view, &kLCSwitcherSafeAreaCompensationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return YES;
+}
+
+static UIEdgeInsets LCMissingSafeAreaCompensationForView(UIView *view, UIEdgeInsets windowInsets) {
+    if (!view) return UIEdgeInsetsZero;
+    UIEdgeInsets current = view.safeAreaInsets;
+    UIEdgeInsets additional = view.additionalSafeAreaInsets;
+    UIEdgeInsets base = UIEdgeInsetsMake(MAX(0.0, current.top - additional.top),
+                                         MAX(0.0, current.left - additional.left),
+                                         MAX(0.0, current.bottom - additional.bottom),
+                                         MAX(0.0, current.right - additional.right));
+    return UIEdgeInsetsMake(MAX(0.0, windowInsets.top - base.top),
+                            MAX(0.0, windowInsets.left - base.left),
+                            MAX(0.0, windowInsets.bottom - base.bottom),
+                            MAX(0.0, windowInsets.right - base.right));
+}
+
+static void LCPushLegacySceneSafeAreaIfNeeded(id appSceneVC, UIWindow *window, BOOL fullscreen) {
+    if (!appSceneVC || !window) return;
+    BOOL usesHosting = NO;
+    @try {
+        SEL hostingSel = NSSelectorFromString(@"usesHostingControllerAPI");
+        if ([appSceneVC respondsToSelector:hostingSel]) {
+            usesHosting = ((BOOL (*)(id, SEL))objc_msgSend)(appSceneVC, hostingSel);
+        }
+    } @catch (__unused NSException *e) {}
+    // iOS 18+ hosting 路径会丢弃 updateSettingsWithBlock: 里写入的安全区，改由 FBScene hook 读取宿主视图 insets。
+    if (usesHosting) return;
+
+    SEL updateSel = NSSelectorFromString(@"updateSettingsWithBlock:");
+    if (![appSceneVC respondsToSelector:updateSel]) return;
+
+    UIEdgeInsets windowInsets = fullscreen ? window.safeAreaInsets : UIEdgeInsetsZero;
+    UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
+    if (window.windowScene) {
+        orientation = window.windowScene.interfaceOrientation;
+    }
+    UIEdgeInsets portraitInsets = fullscreen ? LCSafeAreaInsetsPortraitFromCurrentInsets(windowInsets, orientation) : UIEdgeInsetsZero;
+
+    void (^settingsBlock)(id) = ^(id settings) {
+        if (!settings) return;
+        SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
+        SEL setPortrait = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+        SEL setEdge = NSSelectorFromString(@"setSafeAreaEdgeInsets:");
+        if ([settings respondsToSelector:setPeriphery]) {
+            ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, windowInsets);
+        }
+        if ([settings respondsToSelector:setPortrait]) {
+            ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPortrait, portraitInsets);
+        }
+        if ([settings respondsToSelector:setEdge]) {
+            ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setEdge, windowInsets);
+        }
+    };
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(appSceneVC, updateSel, settingsBlock);
+    } @catch (__unused NSException *e) {}
+}
+
+static void LCRefreshGuestSceneFrame(id appSceneVC) {
+    if (!appSceneVC) return;
+    SEL updateSel = NSSelectorFromString(@"updateFrameWithSettingsBlock:");
+    if (![appSceneVC respondsToSelector:updateSel]) return;
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(appSceneVC, updateSel, nil);
+    } @catch (__unused NSException *e) {}
+}
+
+static BOOL LCApplyFullscreenSafeAreaForDecoratedVC(UIViewController *dvc, BOOL refreshSceneIfChanged) {
+    if (!dvc || !dvc.view.window) return NO;
+
+    id appSceneVC = nil;
+    @try {
+        appSceneVC = [dvc valueForKey:@"appSceneVC"];
+    } @catch (__unused NSException *e) {}
+    if (!appSceneVC) return NO;
+
+    UIView *sceneHostView = nil;
+    @try {
+        sceneHostView = [appSceneVC valueForKey:@"view"];
+    } @catch (__unused NSException *e) {}
+    if (![sceneHostView isKindOfClass:[UIView class]]) {
+        sceneHostView = dvc.view;
+    }
+
+    UIWindow *window = sceneHostView.window ?: dvc.view.window;
+    if (!window) return NO;
+
+    BOOL fullscreen = LCDecoratedVCIsBorderlessFullscreen(dvc);
+    UIView *contentView = nil;
+    @try {
+        contentView = [appSceneVC valueForKey:@"contentView"];
+    } @catch (__unused NSException *e) {}
+
+    UIView *targetHostView = LCFindSceneHostingSafeAreaView(contentView);
+    if (!targetHostView) {
+        targetHostView = LCFindSceneHostingSafeAreaView(sceneHostView);
+    }
+    if (!targetHostView) {
+        targetHostView = [contentView isKindOfClass:[UIView class]] ? contentView : sceneHostView;
+    }
+
+    [sceneHostView layoutIfNeeded];
+    [window layoutIfNeeded];
+
+    // 只补偿 hook 实际读取的那一层，避免父子视图同时加 additionalSafeAreaInsets 造成双重留白
+    BOOL changed = LCClearOwnedSafeAreaCompensationInTreeExcept(sceneHostView, targetHostView);
+    if ([contentView isKindOfClass:[UIView class]] && contentView != sceneHostView) {
+        changed = LCClearOwnedSafeAreaCompensationInTreeExcept(contentView, targetHostView) || changed;
+    }
+
+    UIEdgeInsets windowInsets = window.safeAreaInsets;
+    UIEdgeInsets needed = fullscreen ? LCMissingSafeAreaCompensationForView(targetHostView, windowInsets) : UIEdgeInsetsZero;
+    if (LCSetAdditionalSafeAreaCompensation(targetHostView, needed)) {
+        changed = YES;
+    }
+
+    if (changed) {
+        [sceneHostView layoutIfNeeded];
+    }
+    if (changed) {
+        LCPushLegacySceneSafeAreaIfNeeded(appSceneVC, window, fullscreen);
+    }
+    if (refreshSceneIfChanged && changed) {
+        LCRefreshGuestSceneFrame(appSceneVC);
+    }
+    return changed;
+}
+
+static void LCRefreshAllMultitaskFullscreenSafeAreas(BOOL refreshSceneIfChanged) {
+    if (!gIsMultitaskHostMode) return;
+    LCSwitcher *mgr = [LCSwitcher sharedManager];
+    NSArray<UIViewController *> *dvcs = nil;
+    if (mgr.overlayController) {
+        dvcs = [mgr.overlayController allActiveDecoratedSceneVCs];
+    }
+    for (UIViewController *dvc in dvcs) {
+        LCApplyFullscreenSafeAreaForDecoratedVC(dvc, refreshSceneIfChanged);
+    }
+}
+
+static void LCScheduleMultitaskFullscreenSafeAreaRefresh(void) {
+    LCRefreshAllMultitaskFullscreenSafeAreas(YES);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCRefreshAllMultitaskFullscreenSafeAreas(YES);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.36 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCRefreshAllMultitaskFullscreenSafeAreas(YES);
+    });
+}
+
+static void LCMaximizeAllDecoratedSceneWindows(void) {
+    LCSwitcher *mgr = [LCSwitcher sharedManager];
+    if (!mgr.overlayController) return;
+    for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
+        @try {
+            BOOL isMax = [[dvc valueForKey:@"isMaximized"] boolValue];
+            SEL maxSel = NSSelectorFromString(@"maximizeWindow");
+            if (!isMax && [dvc respondsToSelector:maxSel]) {
+                [dvc performSelector:maxSel];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+}
+
+static void LCUpdateVerticalConstraintsForAllDecoratedWindows(void) {
+    LCSwitcher *mgr = [LCSwitcher sharedManager];
+    if (!mgr.overlayController) return;
+    SEL updateVertSel = NSSelectorFromString(@"updateVerticalConstraints");
+    for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
+        if ([dvc respondsToSelector:updateVertSel]) {
+            @try {
+                [dvc performSelector:updateVertSel];
+            } @catch (__unused NSException *e) {}
+        }
+    }
+}
+
+static void (*orig_DecoratedVC_updateVerticalConstraints)(id, SEL) = NULL;
+static BOOL gFullscreenSafeAreaHookInstalled = NO;
+static BOOL gApplyingFullscreenSafeArea = NO;
+
+static void hook_DecoratedVC_updateVerticalConstraints(id self, SEL _cmd) {
+    if (orig_DecoratedVC_updateVerticalConstraints) {
+        orig_DecoratedVC_updateVerticalConstraints(self, _cmd);
+    }
+    if (gApplyingFullscreenSafeArea) return;
+    if (![self isKindOfClass:[UIViewController class]]) return;
+    UIViewController *dvc = (UIViewController *)self;
+    gApplyingFullscreenSafeArea = YES;
+    LCApplyFullscreenSafeAreaForDecoratedVC(dvc, YES);
+    gApplyingFullscreenSafeArea = NO;
+    __weak UIViewController *weakDVC = dvc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.36 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *strongDVC = weakDVC;
+        if (!strongDVC) return;
+        LCApplyFullscreenSafeAreaForDecoratedVC(strongDVC, YES);
+    });
+}
+
+static void LCInstallFullscreenSafeAreaHookIfNeeded(void) {
+    if (gFullscreenSafeAreaHookInstalled) return;
+    Class dvcCls = LCFindHostClass(@"DecoratedAppSceneViewController");
+    if (!dvcCls) return;
+    SEL sel = NSSelectorFromString(@"updateVerticalConstraints");
+    Method method = class_getInstanceMethod(dvcCls, sel);
+    if (!method) return;
+    IMP current = method_getImplementation(method);
+    if (current == (IMP)hook_DecoratedVC_updateVerticalConstraints) {
+        gFullscreenSafeAreaHookInstalled = YES;
+        return;
+    }
+    orig_DecoratedVC_updateVerticalConstraints = (void (*)(id, SEL))method_setImplementation(method, (IMP)hook_DecoratedVC_updateVerticalConstraints);
+    gFullscreenSafeAreaHookInstalled = YES;
+}
+
 - (BOOL)isActiveMultitaskTrueFullscreen {
     if (!gIsMultitaskHostMode) return NO;
     id gnoix = LCGnoixBridge();
@@ -4262,6 +4614,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
             ((void (*)(id, SEL))objc_msgSend)(gnoix, toggleSel);
             BOOL nowMax = NO;
             @try { nowMax = [[gnoix valueForKey:@"isFocusedMaximized"] boolValue]; } @catch (__unused NSException *e) {}
+            LCScheduleMultitaskFullscreenSafeAreaRefresh();
             return nowMax;
         }
     }
@@ -4291,19 +4644,19 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         }
     }
 
+    LCInstallFullscreenSafeAreaHookIfNeeded();
     SEL toggleSel = NSSelectorFromString(@"toggleDockCollapse");
     if ([dockMgr respondsToSelector:toggleSel]) {
         [dockMgr performSelector:toggleSel];
-        // 确保原版 Dock 在 updateDockFrame 后仍保持隐藏，并同步刷新所有子进程约束
+        // toggleDockCollapse 会异步切 isCollapsed，并在 notifyDockCollapseChanged 里调用 updateVerticalConstraints。
+        // 这里再补一次约束刷新和安全区同步，覆盖手动开关与动画结束后的最终布局。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             LCHideLCMultitaskDockWindow(dockMgr);
-            SEL updateVertSel = NSSelectorFromString(@"updateVerticalConstraints");
-            for (UIViewController *dvc in [self allActiveDecoratedSceneVCs]) {
-                if ([dvc respondsToSelector:updateVertSel]) {
-                    [dvc performSelector:updateVertSel];
-                }
-            }
+            LCUpdateVerticalConstraintsForAllDecoratedWindows();
+            LCScheduleMultitaskFullscreenSafeAreaRefresh();
         });
+    } else {
+        LCScheduleMultitaskFullscreenSafeAreaRefresh();
     }
     return targetCollapsed;
 }
@@ -6117,6 +6470,22 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
         }
     }
 
+    LCInstallFullscreenSafeAreaHookIfNeeded();
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIDeviceOrientationDidChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+        if (!gIsMultitaskHostMode) return;
+        LCScheduleMultitaskFullscreenSafeAreaRefresh();
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidChangeStatusBarOrientationNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+        if (!gIsMultitaskHostMode) return;
+        LCScheduleMultitaskFullscreenSafeAreaRefresh();
+    }];
+
     // 监听 GnoixMultitaskBridge 状态广播（0ms 事件驱动刷新，无需等待定时器）
     [[NSNotificationCenter defaultCenter] addObserverForName:@"GnoixMultitaskSessionsDidChange"
                                                       object:nil
@@ -6163,10 +6532,15 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                     LCHideLCMultitaskDockWindow(dockMgr);
                 }
                 LCActivateMultitaskHostSwitcherIfNeeded(YES);
+                LCInstallFullscreenSafeAreaHookIfNeeded();
                 // 若用户持久化开启了全局完全全屏（preferMultitaskFullscreen），重启 LC 后自动恢复全屏状态
                 BOOL collapsed = NO;
                 @try { collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue]; } @catch (__unused NSException *e) {}
                 BOOL preferFullscreen = LCSharedPreferMultitaskFullscreen();
+                if (preferFullscreen) {
+                    // 先最大化，再折叠 Dock。LiveContainer 只有在 isCollapsed && isMaximized 时才会隐藏顶栏并铺满全屏。
+                    LCMaximizeAllDecoratedSceneWindows();
+                }
                 if (dockMgr && preferFullscreen && !collapsed) {
                     SEL toggleSel = NSSelectorFromString(@"toggleDockCollapse");
                     if ([dockMgr respondsToSelector:toggleSel]) {
@@ -6174,20 +6548,14 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                         collapsed = YES;
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             LCHideLCMultitaskDockWindow(dockMgr);
+                            LCUpdateVerticalConstraintsForAllDecoratedWindows();
+                            LCScheduleMultitaskFullscreenSafeAreaRefresh();
                         });
                     }
                 }
-                if ((collapsed || preferFullscreen) && deepSync) {
-                    LCSwitcher *mgr = [LCSwitcher sharedManager];
-                    for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
-                        @try {
-                            BOOL isMax = [[dvc valueForKey:@"isMaximized"] boolValue];
-                            if (!isMax && [dvc respondsToSelector:NSSelectorFromString(@"maximizeWindow")]) {
-                                [dvc performSelector:NSSelectorFromString(@"maximizeWindow")];
-                            }
-                        } @catch (__unused NSException *e) {}
-                    }
-                }
+                // 全屏时把宿主安全区补给场景；退出全屏时清掉补偿，窗口模式保持原样。
+                // 不在定时器里反复调用 updateVerticalConstraints，避免每 2 秒重播 0.3s 约束动画。
+                LCRefreshAllMultitaskFullscreenSafeAreas(YES);
             } else if (gIsMultitaskHostMode) {
                 LCActivateMultitaskHostSwitcherIfNeeded(NO);
             }
